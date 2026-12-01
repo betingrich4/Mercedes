@@ -5,9 +5,12 @@ import {
 } from '@rexxhayanasi/elaina-baileys'
 import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
+import store from './store.js'
 
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -88,6 +91,9 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
   } else if (target.videoMessage) {
     target = target.videoMessage
     cleanType = 'video'
+  } else if (target.ptvMessage) {
+    target = target.ptvMessage
+    cleanType = 'video'
   } else if (target.stickerMessage) {
     target = target.stickerMessage
     cleanType = 'sticker'
@@ -115,23 +121,34 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
 // ─── VIEW-ONCE MEDIA CACHE ────────────────────────────────────────────────────
 // Menyimpan buffer media view-once sesaat setelah diterima, supaya masih bisa
 // diambil lewat command meskipun pesan aslinya sudah "dibuka"/dihapus di WA.
+// Write-through ke SQLite (store.saveViewOnce) agar cache selamat dari restart.
 const viewOnceCache = new Map()
-const VIEWONCE_TTL = 60 * 60 * 1000 // 1 jam
+const VIEWONCE_TTL = 60 * 60 * 1000 // 1 jam (RAM layer)
+const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000 // 24 jam (SQLite layer)
 
 export function cacheViewOnce(id, payload) {
   if (!id) return
   viewOnceCache.set(id, { ...payload, cachedAt: Date.now() })
+  store.saveViewOnce(id, payload)
 }
 
 export function getViewOnceCache(id) {
   if (!id) return null
   const entry = viewOnceCache.get(id)
-  if (!entry) return null
-  if (Date.now() - entry.cachedAt > VIEWONCE_TTL) {
-    viewOnceCache.delete(id)
-    return null
+  if (entry) {
+    if (Date.now() - entry.cachedAt > VIEWONCE_TTL) {
+      viewOnceCache.delete(id)
+    } else {
+      return entry
+    }
   }
-  return entry
+  // RAM miss / expired → fall back to persistent SQLite cache
+  const row = store.getViewOnce(id)
+  if (!row) return null
+  if (Date.now() - row.cachedAt > VIEWONCE_DB_TTL) return null
+  const restored = { ...row, cachedAt: Date.now() }
+  viewOnceCache.set(id, restored)
+  return restored
 }
 
 export function pruneViewOnceCache() {
@@ -139,6 +156,9 @@ export function pruneViewOnceCache() {
   for (const [id, entry] of viewOnceCache.entries()) {
     if (now - entry.cachedAt > VIEWONCE_TTL) viewOnceCache.delete(id)
   }
+  try {
+    store.pruneViewOnce(VIEWONCE_DB_TTL)
+  } catch {}
 }
 
 export async function fetchBuffer(url, options = {}) {
@@ -248,6 +268,100 @@ export async function getAudioDuration(filePath) {
     }
   } catch {}
   return 0
+}
+
+export async function hasAudioStream(mediaBuffer) {
+  if (!Buffer.isBuffer(mediaBuffer) || mediaBuffer.length === 0) return false
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpFile = path.join(os.tmpdir(), `probe_aud_${uniqueId}.bin`)
+  fs.writeFileSync(tmpFile, mediaBuffer)
+  try {
+    const { stderr } = await execFilePromise(FFMPEG_BIN, ['-i', tmpFile]).catch((e) => e)
+    return /Stream\s+#\d+:\d+.*:\s*Audio:/i.test(stderr || '')
+  } catch {
+    return false
+  } finally {
+    fs.rmSync(tmpFile, { force: true })
+  }
+}
+
+export async function generateAudioWaveform(filePath, samples = 64) {
+  try {
+    const { stdout } = await execFilePromise(
+      FFMPEG_BIN,
+      [
+        '-i', filePath,
+        '-ac', '1',
+        '-ar', '8000',
+        '-f', 's16le',
+        '-acodec', 'pcm_s16le',
+        'pipe:1'
+      ],
+      { encoding: 'buffer', maxBuffer: 64 * 1024 * 1024 }
+    )
+
+    const sampleCount = Math.floor(stdout.length / 2)
+    if (sampleCount === 0) return new Uint8Array(samples)
+
+    const blockSize = Math.max(1, Math.floor(sampleCount / samples))
+    const rawBars = []
+
+    for (let i = 0; i < samples; i++) {
+      const start = i * blockSize
+      let sum = 0
+      let count = 0
+
+      for (let j = 0; j < blockSize && start + j < sampleCount; j++) {
+        sum += Math.abs(stdout.readInt16LE((start + j) * 2))
+        count++
+      }
+
+      rawBars.push(count > 0 ? sum / count : 0)
+    }
+
+    const maxPeak = Math.max(...rawBars, 1)
+    return new Uint8Array(rawBars.map((v) => Math.min(100, Math.floor((v / maxPeak) * 100))))
+  } catch {
+    return new Uint8Array(samples)
+  }
+}
+
+export async function convertBufferToPtt(audioBuffer) {
+  if (!Buffer.isBuffer(audioBuffer) || audioBuffer.length === 0) {
+    throw new Error('Audio buffer is empty or invalid.')
+  }
+
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpIn = path.join(os.tmpdir(), `ptt_in_${uniqueId}.bin`)
+  const tmpOut = path.join(os.tmpdir(), `ptt_out_${uniqueId}.ogg`)
+
+  fs.writeFileSync(tmpIn, audioBuffer)
+
+  try {
+    await execFilePromise(FFMPEG_BIN, [
+      '-y',
+      '-i', tmpIn,
+      '-vn', '-sn', '-dn',
+      '-map_metadata', '-1',
+      '-c:a', 'libopus',
+      '-b:a', '48k',
+      '-ar', '48000',
+      '-ac', '1',
+      '-vbr', 'on',
+      '-application', 'voip',
+      '-avoid_negative_ts', 'make_zero',
+      tmpOut
+    ])
+
+    const buffer = fs.readFileSync(tmpOut)
+    const seconds = await getAudioDuration(tmpOut)
+    const waveform = await generateAudioWaveform(tmpOut)
+
+    return { buffer, seconds, waveform }
+  } finally {
+    fs.rmSync(tmpIn, { force: true })
+    fs.rmSync(tmpOut, { force: true })
+  }
 }
 
 export async function convertToGifVideo(inputPath, outputPath) {
@@ -409,6 +523,9 @@ export default {
   formatSize,
   convertToOpus,
   getAudioDuration,
+  hasAudioStream,
+  generateAudioWaveform,
+  convertBufferToPtt,
   convertToGifVideo,
   downloadMedia,
   fetchBuffer,

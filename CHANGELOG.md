@@ -458,3 +458,63 @@ This release expands the earthquake information command into a subscription-base
 
 > habNoir
 
+
+---
+
+## ✧ Marimo ── v1.6.4 ✧
+› Feature Release / Channel Push, Audio Sticker, Instagram Downloader & GitHub Baileys Source
+
+This release introduces WhatsApp Channel publishing with admin verification, a full-featured Audio Sticker generator aligned with `rexxzyid/elaina-baileys`, an Instagram downloader, persistent SQLite View-Once caching, and switches the Baileys dependency directly to the upstream GitHub repository.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. WhatsApp Channel Push Plugin (plugins/owner/pushch.js)
+    › Added owner-only `.pushch` command (aliases: `sendch`, `chpush`) accepting Channel invite links (`whatsapp.com/channel/...`, `wa.me/channel/...`), full `@newsletter` JIDs, or raw numeric channel IDs.
+    › Implemented strict bot admin/owner verification via `newsletterMetadata` (`viewer_metadata.role`) with JID re-query and `newsletterSubscribed` fallback, blocking non-admin channels and inactive channel states.
+    › Full content publishing support via reply (or attached media / inline text):
+      - Text messages, images, videos, GIFs (`gifPlayback`), video notes (`ptvMessage`), and cached View-Once media.
+      - Documents preserving original `fileName`, `mimetype`, `pageCount`, and captions.
+      - All sticker formats: static WebP, animated WebP (RIFF `VP8X`/`ANIM`/`ANMF` inspection), avatar stickers, Lottie/1P (`.was` via `isLottie`), and non-WebP normalization fallback.
+      - Audio and voice notes automatically transcoded to OGG/Opus PTT (`audio/ogg; codecs=opus`, `ptt: true`) with exact `seconds` duration and 64-bar `waveform` generation for newsletter compatibility.
+
+[+] 2. Audio Sticker Generator (plugins/tools/stickeraudio.js)
+    › Added `.stickeraudio` command (aliases: `staudio`, `saudio`, `sa`) following the `elaina-baileys` `sendStAudioMessage` / `audioStickerMessage` protobuf specification.
+    › Supports dual dispatch: uses native `conn.sendStAudioMessage` when available and falls back seamlessly to `prepareWAMessageMedia` + `generateWAMessageFromContent` + `relayMessage` with identical wire structure.
+    › Four creation workflows:
+      - One-step video with sound (automatically extracts animated WebP sticker with EXIF and OGG/Opus audio; saves visual draft automatically if the video is silent).
+      - One-step visual (sticker/image/video) paired with a direct audio URL.
+      - One-step image/video attachment sent while replying to an audio or voice note.
+      - Two-step visual ↔ audio pairing with a 5-minute TTL draft store and `.saudio cancel` reset.
+
+[+] 3. Instagram Media Downloader (plugins/downloader/instagram.js)
+    › Added `.ig` downloader command (aliases: `igdl`, `instagram`, `igstory`) supporting posts, reels, carousel albums, and stories via URL or username.
+
+[+] 4. Media & Persistent View-Once Caching Enhancements (utils/myfunction.js, utils/store.js, handler.js)
+    › Added `convertBufferToPtt` (FFmpeg OGG/Opus mono 48kHz transcoding with duration and waveform), `generateAudioWaveform` (64-bar PCM amplitude extraction), and `hasAudioStream` audio track probing.
+    › Extended `downloadMedia` to unwrap and download `ptvMessage` video notes.
+    › Added SQLite `viewonce` table (`saveViewOnce`, `getViewOnce`, `pruneViewOnce`) with RAM + SQLite write-through caching (24h persistence across restarts) and moved `cacheIncomingViewOnce` ahead of the offline-sync timestamp guard in `handler.js`.
+
+[+] 5. Upstream Baileys GitHub Source & Workspace Updates (package.json, config.json, .gitignore)
+    › Updated `@rexxhayanasi/elaina-baileys` in `package.json` to `github:rexxzyid/elaina-baileys` to track upstream GitHub releases directly.
+    › Aligned project version to `1.6.4` in `package.json` and `config.json`.
+
+✧ File Modification Matrix (v1.6.3 vs v1.6.4) ✧
+
+› package.json                       ➔ Switched `@rexxhayanasi/elaina-baileys` to `github:rexxzyid/elaina-baileys` and bumped version to 1.6.4.
+› config.json                        ➔ Aligned `botVersion` to 1.6.4.
+› handler.js                         ➔ Moved View-Once media caching before the offline-sync timestamp guard.
+› ./utils/store.js                   ➔ Added SQLite `viewonce` table and prepared statements (`saveViewOnce`, `getViewOnce`, `pruneViewOnce`).
+› ./utils/myfunction.js              ➔ Added `ptvMessage` download support, `hasAudioStream`, `generateAudioWaveform`, `convertBufferToPtt`, and SQLite-backed View-Once cache.
+› ./plugins/owner/pushch.js          ➔ NEW: WhatsApp Channel push plugin with admin check, all-sticker support, and auto-PTT conversion.
+› ./plugins/tools/stickeraudio.js    ➔ NEW: Audio Sticker generator with native `sendStAudioMessage` + proto fallback and 4 creation flows.
+› ./plugins/downloader/instagram.js  ➔ NEW: Instagram post, reel, carousel, and story downloader.
+› CHANGELOG.md                       ➔ Added v1.6.4 technical release changelog.
+
+✧ Metadata ✧
+
+› Version : 1.6.4
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

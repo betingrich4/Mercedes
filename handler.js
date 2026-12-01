@@ -44,6 +44,16 @@ export async function handleMessages(sock, rawM, plugins) {
   if (msgId && store.isMessageProcessed(chat, msgId)) return
   if (msgId) store.markMessageProcessed(chat, msgId)
 
+  const m = smsg(sock, rawM)
+  const config = getConfig()
+
+  // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD) ──────────────────────────────────
+  // Must run before the offline-sync timestamp guard below, otherwise view-once
+  // media delivered while the server was down is discarded and never cached.
+  if (m.isViewOnce && !m.isFromMe) {
+    await cacheIncomingViewOnce(m)
+  }
+
   const msgTimestamp = Number(rawM.messageTimestamp || 0) * 1000
   if (msgTimestamp > 0) {
     const now = Date.now()
@@ -51,13 +61,6 @@ export async function handleMessages(sock, rawM, plugins) {
     if (msgTimestamp < BOT_START_TIME - 15000) return
     // Ignore buffered messages delayed for more than 60 seconds
     if (now - msgTimestamp > 60000) return
-  }
-
-  const m = smsg(sock, rawM)
-  const config = getConfig()
-
-  if (m.isViewOnce && !m.isFromMe) {
-    await cacheIncomingViewOnce(m)
   }
 
   let groupMetadata = null

@@ -1,6 +1,6 @@
 {
   "name": "habnoir",
-  "version": "1.6.2",
+  "version": "1.6.4",
   "description": "",
   "license": "MIT",
   "author": "habNoir",
@@ -12,7 +12,7 @@
   "dependencies": {
     "@gradio/client": "^2.5.1",
     "@napi-rs/canvas": "^1.0.9",
-    "@rexxhayanasi/elaina-baileys": "latest",
+    "@rexxhayanasi/elaina-baileys": "github:rexxzyid/elaina-baileys",
     "axios": "^1.20.0",
     "better-sqlite3": "^13.0.3",
     "ffmpeg": "^1.1.3",

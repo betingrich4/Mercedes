@@ -78,6 +78,17 @@ db.exec(`
     value TEXT,
     updatedAt INTEGER
   );
+
+  CREATE TABLE IF NOT EXISTS viewonce (
+    id TEXT PRIMARY KEY,
+    chat TEXT,
+    mediaType TEXT,
+    mimetype TEXT,
+    caption TEXT,
+    sender TEXT,
+    data BLOB,
+    cachedAt INTEGER
+  );
 `)
 
 // ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
@@ -175,7 +186,18 @@ const stmts = {
     ON CONFLICT(key) DO UPDATE SET
       value = excluded.value,
       updatedAt = excluded.updatedAt
-  `)
+  `),
+
+  upsertViewOnce: db.prepare(`
+    INSERT INTO viewonce (id, chat, mediaType, mimetype, caption, sender, data, cachedAt)
+    VALUES (@id, @chat, @mediaType, @mimetype, @caption, @sender, @data, @cachedAt)
+    ON CONFLICT(id) DO UPDATE SET
+      data = excluded.data,
+      cachedAt = excluded.cachedAt
+  `),
+
+  getViewOnce: db.prepare(`SELECT * FROM viewonce WHERE id = ? LIMIT 1`),
+  deleteViewOnce: db.prepare(`DELETE FROM viewonce WHERE cachedAt < ?`)
 }
 
 // ─── RETRY COUNTER CACHE (BAILEYS BUFFER GUARD) ──────────────────────────────
@@ -505,6 +527,41 @@ export const store = {
       value: String(value),
       updatedAt: Date.now()
     })
+  },
+
+  // 7. Persistent View-Once Media Cache
+  saveViewOnce: (id, payload) => {
+    if (!id || !Buffer.isBuffer(payload?.buffer)) return false
+    stmts.upsertViewOnce.run({
+      id,
+      chat: payload.chat || null,
+      mediaType: payload.mediaType || 'image',
+      mimetype: payload.mimetype || null,
+      caption: payload.caption || '',
+      sender: payload.sender || null,
+      data: payload.buffer,
+      cachedAt: Date.now()
+    })
+    return true
+  },
+
+  getViewOnce: (id) => {
+    if (!id) return null
+    const row = stmts.getViewOnce.get(id)
+    if (!row?.data) return null
+    return {
+      buffer: Buffer.from(row.data),
+      mediaType: row.mediaType,
+      mimetype: row.mimetype,
+      caption: row.caption || '',
+      sender: row.sender,
+      chat: row.chat,
+      cachedAt: row.cachedAt
+    }
+  },
+
+  pruneViewOnce: (maxAgeMs = 24 * 60 * 60 * 1000) => {
+    return stmts.deleteViewOnce.run(Date.now() - maxAgeMs).changes
   }
 }
 
