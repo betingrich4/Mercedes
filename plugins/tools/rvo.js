@@ -1,60 +1,92 @@
-import { downloadMedia, getViewOnceCache, getWaitMessage } from '../../utils/myfunction.js'
+import {
+  extractViewOnceMessage,
+  convertBufferToPtt
+} from '../../utils/myfunction.js'
 
 const handler = async (m, { conn, usedPrefix, command }) => {
-  // 1. GUARD — contextual explanation when quoted target is not a view-once message.
+  // 1. GUARD — contextual explanation when the replied target is not a view-once message.
   const target = m.quoted
 
   if (!target || !target.isViewOnce) {
     return await m.reply(
       `*Read View Once*\n\n` +
-      `Reply to a view-once photo, video, or voice note with this command to reveal it.\n\n` +
+      `Reply to any view-once message (text, photo, video, voice note, video note, document, or sticker) to reveal it.\n\n` +
       `Example:\n` +
       `Reply to a view-once message with ${usedPrefix}${command}`
     )
   }
 
-  // 2. NOTIFY — required for media extraction & downloading.
-  await m.reply(getWaitMessage())
+  // 2. WORK — extract via per-socket ExtracViewOnceMessageTYPE + SQLite fallback. No try/catch.
+  const result = await extractViewOnceMessage(conn, target)
 
-  // 3. WORK — no try/catch or console.error. Let failures throw to executePlugin.
-  const stanzaId = target.key?.id
-  let buffer, mediaType, mimetype, caption
-
-  const cached = getViewOnceCache(stanzaId)
-
-  if (cached) {
-    buffer = cached.buffer
-    mediaType = cached.mediaType
-    mimetype = cached.mimetype
-    caption = cached.caption
-  } else {
-    const type = target.type
-    mediaType = (type || '').replace('Message', '') || 'image'
-    buffer = await downloadMedia(target.msg, mediaType)
-    mimetype = target.msg?.[type]?.mimetype
-    caption = target.msg?.[type]?.caption || ''
+  // 4. DELIVER — return the send call for every supported view-once type.
+  if (result.mediaType === 'text') {
+    return await m.reply(
+      `*View Once Text*\n\n` +
+      `${result.text}`
+    )
   }
 
-  // 4. DELIVER — return the send call.
-  if (mediaType === 'video') {
+  if (result.mediaType === 'video' || result.mediaType === 'ptv') {
     return await conn.sendMessage(
       m.chat,
-      { video: buffer, mimetype: mimetype || 'video/mp4', caption },
+      {
+        video: result.buffer,
+        mimetype: result.mimetype || 'video/mp4',
+        ...(result.caption ? { caption: result.caption } : {})
+      },
       { quoted: m }
     )
   }
 
-  if (mediaType === 'audio') {
+  if (result.mediaType === 'audio') {
+    const ptt = await convertBufferToPtt(result.buffer)
     return await conn.sendMessage(
       m.chat,
-      { audio: buffer, mimetype: mimetype || 'audio/mp4', ptt: true },
+      {
+        audio: ptt.buffer,
+        mimetype: 'audio/ogg; codecs=opus',
+        ptt: true,
+        seconds: ptt.seconds,
+        waveform: ptt.waveform
+      },
+      { quoted: m }
+    )
+  }
+
+  if (result.mediaType === 'document') {
+    return await conn.sendMessage(
+      m.chat,
+      {
+        document: result.buffer,
+        fileName: result.fileName || 'document',
+        mimetype: result.mimetype || 'application/octet-stream',
+        ...(result.caption ? { caption: result.caption } : {})
+      },
+      { quoted: m }
+    )
+  }
+
+  if (result.mediaType === 'sticker') {
+    return await conn.sendMessage(
+      m.chat,
+      {
+        sticker: result.buffer,
+        mimetype: result.mimetype || 'image/webp',
+        ...(result.isAnimated ? { isAnimated: true } : {}),
+        ...(result.isLottie ? { isLottie: true } : {})
+      },
       { quoted: m }
     )
   }
 
   return await conn.sendMessage(
     m.chat,
-    { image: buffer, caption },
+    {
+      image: result.buffer,
+      mimetype: result.mimetype || 'image/jpeg',
+      ...(result.caption ? { caption: result.caption } : {})
+    },
     { quoted: m }
   )
 }

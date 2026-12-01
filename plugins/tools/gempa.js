@@ -48,13 +48,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 1. NOTIFY — mandatory waiting notice before fetching remote data
-  await m.reply(
-    `*Fetching Earthquake Info*\n\n` +
-    `Retrieving the latest earthquake report from BMKG Indonesia. This may take a moment.`
-  )
-
-  // 2. WORK — fetch official BMKG autogempa JSON payload (no local try/catch)
+  // 1. WORK — fetch official BMKG autogempa JSON payload (no local try/catch)
   const jsonBuffer = await fetchBuffer('https://data.bmkg.go.id/DataMKG/TEWS/autogempa.json')
   const data = JSON.parse(jsonBuffer.toString('utf-8'))
   const gempa = data?.Infogempa?.gempa

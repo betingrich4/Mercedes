@@ -89,6 +89,13 @@ db.exec(`
     data BLOB,
     cachedAt INTEGER
   );
+
+  CREATE TABLE IF NOT EXISTS processed_messages (
+    remoteJid TEXT NOT NULL,
+    id TEXT NOT NULL,
+    processedAt INTEGER NOT NULL,
+    PRIMARY KEY (remoteJid, id)
+  );
 `)
 
 // ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
@@ -118,6 +125,10 @@ const stmts = {
 
   getMessage: db.prepare(`
     SELECT message FROM messages WHERE remoteJid = ? AND id = ? LIMIT 1
+  `),
+
+  getMessageById: db.prepare(`
+    SELECT message FROM messages WHERE id = ? LIMIT 1
   `),
 
   upsertGroup: db.prepare(`
@@ -197,7 +208,14 @@ const stmts = {
   `),
 
   getViewOnce: db.prepare(`SELECT * FROM viewonce WHERE id = ? LIMIT 1`),
-  deleteViewOnce: db.prepare(`DELETE FROM viewonce WHERE cachedAt < ?`)
+  deleteViewOnce: db.prepare(`DELETE FROM viewonce WHERE cachedAt < ?`),
+
+  hasProcessedMsg: db.prepare(`SELECT 1 FROM processed_messages WHERE remoteJid = ? AND id = ? LIMIT 1`),
+  insertProcessedMsg: db.prepare(`
+    INSERT OR IGNORE INTO processed_messages (remoteJid, id, processedAt)
+    VALUES (?, ?, ?)
+  `),
+  deleteOldProcessedMsgs: db.prepare(`DELETE FROM processed_messages WHERE processedAt < ?`)
 }
 
 // ─── RETRY COUNTER CACHE (BAILEYS BUFFER GUARD) ──────────────────────────────
@@ -215,23 +233,46 @@ export const msgRetryCounterCache = {
   flushAll: () => msgRetryMap.clear()
 }
 
-// ─── IN-MEMORY MESSAGE DEDUPLICATION ─────────────────────────────────────────
+// ─── PERSISTENT MESSAGE DEDUPLICATION (RAM + SQLITE) ─────────────────────────
+// Survives bot restarts and unstable-network reconnects so previously executed
+// commands are never re-processed when WhatsApp replays queued stanzas.
 const processedMsgSet = new Set()
 const MAX_PROCESSED_KEYS = 5000
 
 export function isMessageProcessed(remoteJid, id) {
   if (!id) return false
-  const key = `${remoteJid}:${id}`
-  return processedMsgSet.has(key)
+  const jid = remoteJid || ''
+  const key = `${jid}:${id}`
+  if (processedMsgSet.has(key)) return true
+  try {
+    const row = stmts.hasProcessedMsg.get(jid, id)
+    if (row) {
+      processedMsgSet.add(key)
+      return true
+    }
+  } catch {}
+  return false
 }
 
 export function markMessageProcessed(remoteJid, id) {
   if (!id) return
-  const key = `${remoteJid}:${id}`
+  const jid = remoteJid || ''
+  const key = `${jid}:${id}`
   processedMsgSet.add(key)
   if (processedMsgSet.size > MAX_PROCESSED_KEYS) {
     const firstKey = processedMsgSet.keys().next().value
     processedMsgSet.delete(firstKey)
+  }
+  try {
+    stmts.insertProcessedMsg.run(jid, id, Date.now())
+  } catch {}
+}
+
+export function pruneProcessedMessages(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
+  try {
+    return stmts.deleteOldProcessedMsgs.run(Date.now() - maxAgeMs).changes
+  } catch {
+    return 0
   }
 }
 
@@ -241,6 +282,7 @@ export const store = {
   msgRetryCounterCache,
   isMessageProcessed,
   markMessageProcessed,
+  pruneProcessedMessages,
 
   // 1. Session Storage via Elaina-Baileys built-in SQLite engine
   getAuthState: async () => {
@@ -369,6 +411,16 @@ export const store = {
   loadMessage: async (remoteJid, id) => {
     try {
       const row = stmts.getMessage.get(remoteJid, id)
+      return row ? JSON.parse(row.message) : undefined
+    } catch {
+      return undefined
+    }
+  },
+
+  loadMessageById: async (id) => {
+    try {
+      if (!id) return undefined
+      const row = stmts.getMessageById.get(id)
       return row ? JSON.parse(row.message) : undefined
     } catch {
       return undefined
@@ -529,17 +581,25 @@ export const store = {
     })
   },
 
-  // 7. Persistent View-Once Media Cache
+  // 7. Persistent View-Once Cache (supports text, image, video, audio, ptv, document, sticker)
   saveViewOnce: (id, payload) => {
-    if (!id || !Buffer.isBuffer(payload?.buffer)) return false
+    if (!id || !payload) return false
+    const mediaType = payload.mediaType || 'image'
+    const isText = mediaType === 'text'
+    const data = isText
+      ? Buffer.from(String(payload.text || ''), 'utf8')
+      : payload.buffer
+
+    if (!Buffer.isBuffer(data) || (isText && data.length === 0)) return false
+
     stmts.upsertViewOnce.run({
       id,
       chat: payload.chat || null,
-      mediaType: payload.mediaType || 'image',
-      mimetype: payload.mimetype || null,
-      caption: payload.caption || '',
+      mediaType,
+      mimetype: payload.mimetype || (isText ? 'text/plain' : null),
+      caption: isText ? String(payload.text || '') : (payload.caption || ''),
       sender: payload.sender || null,
-      data: payload.buffer,
+      data,
       cachedAt: Date.now()
     })
     return true
@@ -549,6 +609,16 @@ export const store = {
     if (!id) return null
     const row = stmts.getViewOnce.get(id)
     if (!row?.data) return null
+    if (row.mediaType === 'text') {
+      return {
+        mediaType: 'text',
+        text: row.caption || Buffer.from(row.data).toString('utf8'),
+        mimetype: row.mimetype || 'text/plain',
+        sender: row.sender,
+        chat: row.chat,
+        cachedAt: row.cachedAt
+      }
+    }
     return {
       buffer: Buffer.from(row.data),
       mediaType: row.mediaType,

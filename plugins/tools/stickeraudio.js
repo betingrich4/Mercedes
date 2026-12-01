@@ -135,7 +135,7 @@ async function prepareVisualSticker(visualSource) {
   }
 
   const isVideo = visualSource.kind === 'video' || visualSource.kind === 'ptv'
-  const stickerBuffer = await createSticker(rawBuffer, { isVideo, quality: 100 })
+  const stickerBuffer = await createSticker(rawBuffer, { isVideo, unlimited: true, quality: 100 })
   return {
     stickerBuffer,
     isAnimated: isVideo || isAnimatedWebP(stickerBuffer),
@@ -288,11 +288,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   // Two-step save: audio only (no visual attached and no pending visual).
   if (quotedAudio && !visualSource && !hasPendingVisual) {
-    await m.reply(
-      `*Saving Audio Clip*\n\n` +
-      `Preparing your audio clip for pairing. This may take a moment.`
-    )
-
     const rawAudio = await downloadMedia(quotedAudio.msg, 'audio')
     const ptt = await convertBufferToPtt(rawAudio)
     savePendingSession(m, {
@@ -312,11 +307,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   // Two-step save: static/animated sticker or image only (no audio source and no pending audio).
   if (visualSource && !isVideoVisual && !hasExplicitAudio && !hasPendingAudio) {
-    await m.reply(
-      `*Saving Visual Sticker*\n\n` +
-      `Preparing your sticker visual for pairing. This may take a moment.`
-    )
-
     const visual = await prepareVisualSticker(visualSource)
     savePendingSession(m, { kind: 'visual', visual })
 
@@ -327,13 +317,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. NOTIFY — single wait message before media processing and audio sticker upload.
-  await m.reply(
-    `*Generating Audio Sticker*\n\n` +
-    `Converting visual and audio into a WhatsApp audio sticker. This may take a moment.`
-  )
-
-  // 4. WORK — build visual sticker and OGG/Opus audio payloads.
+  // 3. WORK — build visual sticker and OGG/Opus audio payloads.
   let visualResult = null
   let audioResult = null
 

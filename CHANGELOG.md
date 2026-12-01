@@ -518,3 +518,63 @@ This release introduces WhatsApp Channel publishing with admin verification, a f
 › Author  : habNoir
 
 > habNoir
+
+---
+
+## ✧ Marimo ── v1.6.5 ✧
+› Reliability & Quality Release / View-Once Extractor Migration, Full-Quality Audio Stickers, Persistent Dedup & Local Canvas Renderers
+
+This release migrates the entire View-Once subsystem to upstream `elaina-baileys` `ExtracViewOnceMessageTYPE`, resolves animated WebP corruption and duration limits for Audio Stickers, removes noisy `libsignal` terminal dumps, eliminates stale command replays after restarts or network lag, strips text waiting messages across all plugins (retaining emoji execution reactions), and replaces dead third-party sticker APIs with local `@napi-rs/canvas` renderers.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. View-Once Migration to `ExtracViewOnceMessageTYPE` (utils/myfunction.js, utils/store.js, handler.js, hab.js, plugins/tools/rvo.js, plugins/owner/pushch.js)
+    › Integrated per-socket `ExtracViewOnceMessageTYPE` (`getViewOnceExtractor`, `cacheViewOnceMessage`, `extractViewOnceMessage`) from `rexxzyid/elaina-baileys` with SQLite write-through persistence.
+    › Full support across all 7 View-Once types (`text`, `image`, `video`, `audio`, `ptv`, `document`, `sticker`) and all nested wrappers (`viewOnceMessage`, `viewOnceMessageV2`, `viewOnceMessageV2Extension`, `ephemeralMessage`).
+    › Enabled caching for self-sent/linked-device View-Once messages (`fromMe: true` and `messages.upsert` `type === 'append'`).
+    › Added 4-layer recovery (`ExtracViewOnceMessageTYPE` RAM → SQLite `viewonce` → direct quoted extraction → SQLite `messages` table lookup via `store.loadMessageById` with `proto.Message.fromObject` hydration) to survive stripped `quotedMessage` previews and `@lid`/`@s.whatsapp.net` JID differences.
+
+[+] 2. Animated WebP & Audio Sticker Quality Overhaul (utils/sticker.js, plugins/tools/stickeraudio.js, plugins/owner/pushch.js)
+    › Fixed `VP8X` alpha bit (`0x10`) corruption caused by `node-webpmux` by injecting WhatsApp EXIF chunks directly into RIFF `VP8X` (`VP8X = 0x1a`: Alpha + EXIF + Animation) without altering `ANMF` frames.
+    › Switched animated encoding to full-canvas `512×512` `libwebp` + `format=yuva420p` frames, eliminating `libwebp_anim` sub-rectangle delta seam lines and block artifacts.
+    › Added `unlimited: true` (`q:v 100`, full video duration, original FPS, zero size-budget downgrade) for Audio Stickers (`stickeraudio.js`), matching upstream `elaina-baileys` behavior.
+    › Updated `pushch.js` to preserve `audioStickerMessage` when publishing audio stickers to channels and reject non-admin/inactive channels silently without wait text.
+
+[+] 3. Anti-Spam Session Logs & Persistent Stale-Command Guard (hab.js, handler.js, utils/store.js)
+    › Extended `libsignal` console interceptor in `hab.js` across `console.log`, `console.info`, `console.warn`, and `console.error` (plus `SessionEntry` object detection) to silence `Closing session: SessionEntry` dumps completely.
+    › Migrated message deduplication (`isMessageProcessed` / `markMessageProcessed`) to a persistent SQLite `processed_messages` table with automatic 7-day pruning (`pruneProcessedMessages`), preventing executed commands from re-firing across restarts.
+    › Added protobuf `Long`-safe timestamp parsing (`extractTimestampMs`), reconnect cutoff tracking (`markSocketConnected()` on every `connection === 'open'`), and a strict 20-second staleness limit to ignore lag-delayed or offline backlog commands.
+
+[+] 4. Waiting Message Removal (config.json, utils/myfunction.js, plugins/**)
+    › Removed `messages.wait` from `config.json`, `getWaitMessage()` from `utils/myfunction.js`, and all intermediate text waiting replies across all 12 plugins while keeping automatic `⌛` → `✔️` / `✖️` reactions in `utils/errorHandler.js` intact.
+
+[+] 5. Local Canvas Sticker Renderers & Live Bug Fixes (plugins/fun/*, plugins/downloader/instagram.js, plugins/tools/crm.js)
+    › Replaced dead `api.deline.web.id` (`ENOTFOUND`) endpoints in `brat.js`, `bratg.js`, and `fakeXNXX.js` with zero-dependency local `@napi-rs/canvas` + `sharp` 512×512 renderers.
+    › Fixed `instagram.js` webpack module `7027` signer to `await` its Promise export and `.unref()` VM timers to prevent event-loop hangs.
+    › Removed duplicate `crm` command alias from `plugins/tools/crm.js` (resolving collision with `plugins/owner/crm.js`; all 57 commands now collision-free).
+
+✧ File Modification Matrix (v1.6.4 vs v1.6.5) ✧
+
+› package.json & config.json         ➔ Bumped version to 1.6.5 and removed `messages.wait`.
+› hab.js                             ➔ Silenced all `libsignal` console methods, cached `append` view-once messages, wired `markSocketConnected()` and `pruneProcessedMessages()`.
+› handler.js                         ➔ Migrated to `cacheViewOnceMessage`, added `Long`-safe timestamp parser and strict reconnect/lag guards.
+› ./utils/store.js                   ➔ Added `processed_messages` table, `loadMessageById()`, and text+media `viewonce` persistence.
+› ./utils/myfunction.js              ➔ Integrated per-socket `ExtracViewOnceMessageTYPE` with 4-layer recovery; removed `getWaitMessage()`.
+› ./utils/sticker.js                 ➔ Added lossless `VP8X` EXIF injection, full-frame `libwebp` + `yuva420p`, and unlimited `q:v 100` mode for audio stickers.
+› ./plugins/tools/rvo.js             ➔ Rebuilt on `extractViewOnceMessage` supporting all 7 view-once types.
+› ./plugins/owner/pushch.js          ➔ Added `audioStickerMessage` preservation, `extractViewOnceMessage` routing, and immediate silent admin check.
+› ./plugins/tools/stickeraudio.js    ➔ Removed duration limits, enabled unlimited `q:v 100` visual encoding, and removed wait texts.
+› ./plugins/fun/brat.js, bratg.js, fakeXNXX.js ➔ Replaced dead external API with local `@napi-rs/canvas` rendering.
+› ./plugins/downloader/instagram.js  ➔ Awaited Promise export on webpack module `7027` and `.unref()`ed VM timers.
+› ./plugins/tools/crm.js             ➔ Removed duplicate `crm` command alias.
+› ./plugins/** (12 plugins)          ➔ Stripped all text waiting/processing messages.
+› CHANGELOG.md                       ➔ Added v1.6.5 release changelog.
+
+✧ Metadata ✧
+
+› Version : 1.6.5
+› Engine  : @rexxhayanasi/elaina-baileys v1.4.12 (github:rexxzyid/elaina-baileys)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

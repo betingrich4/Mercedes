@@ -177,8 +177,8 @@ const handler = async (m, { conn, args, text, usedPrefix, command }) => {
   return await conn.relayMessage(m.chat, generatedMsg.message, { messageId: generatedMsg.key.id })
 }
 
-handler.help = ['crm <type> [text]']
+handler.help = ['createrelay <type> [text]']
 handler.tags = ['tools']
-handler.command = ['crm', 'createrelay', 'relaymsg']
+handler.command = ['createrelay', 'relaymsg']
 
 export default handler

@@ -6,7 +6,7 @@ import {
 import {
   downloadMedia,
   convertBufferToPtt,
-  getViewOnceCache,
+  extractViewOnceMessage,
   getMessageContent
 } from '../../utils/myfunction.js'
 import { createSticker } from '../../utils/sticker.js'
@@ -125,6 +125,15 @@ async function resolveChannelAccess(conn, target) {
 // Inspect the quoted or current message to determine the content kind to push.
 function inspectSourceContent(m, extraText) {
   if (m.quoted) {
+    // Route all view-once replies through ExtracViewOnceMessageTYPE during the work phase.
+    if (m.quoted.isViewOnce) {
+      return {
+        kind: 'viewonce',
+        target: m.quoted,
+        caption: extraText
+      }
+    }
+
     const qMsg = m.quoted.msg || {}
 
     if (qMsg.imageMessage) {
@@ -149,19 +158,6 @@ function inspectSourceContent(m, extraText) {
     }
     if (qMsg.audioMessage) {
       return { kind: 'audio', msg: qMsg, node: qMsg.audioMessage }
-    }
-
-    // Support cached view-once media when the original payload is no longer directly downloadable.
-    if (m.quoted.isViewOnce && m.quoted.key?.id) {
-      const cached = getViewOnceCache(m.quoted.key.id)
-      if (cached && cached.buffer) {
-        return {
-          kind: cached.mediaType,
-          cachedBuffer: cached.buffer,
-          node: { mimetype: cached.mimetype },
-          caption: extraText || cached.caption || ''
-        }
-      }
     }
 
     const quotedText = (m.quoted.text || '').trim()
@@ -192,7 +188,28 @@ function inspectSourceContent(m, extraText) {
 }
 
 // Build the newsletter-ready message payload for any supported content type.
-async function buildChannelPayload(source) {
+async function buildChannelPayload(conn, source) {
+  if (source.kind === 'viewonce') {
+    const extracted = await extractViewOnceMessage(conn, source.target)
+    if (extracted.mediaType === 'text') {
+      return {
+        payload: { text: extracted.text },
+        label: 'View Once Text'
+      }
+    }
+    return await buildChannelPayload(conn, {
+      kind: extracted.mediaType,
+      cachedBuffer: extracted.buffer,
+      node: {
+        mimetype: extracted.mimetype,
+        fileName: extracted.fileName,
+        isAnimated: extracted.isAnimated,
+        isLottie: extracted.isLottie
+      },
+      caption: source.caption || extracted.caption || ''
+    })
+  }
+
   if (source.kind === 'text') {
     return {
       payload: { text: source.text },
@@ -490,14 +507,8 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 3. NOTIFY — required before media downloading, conversion, and channel upload.
-  await m.reply(
-    `*Pushing to Channel*\n\n` +
-    `Preparing and publishing your content to the channel. This may take a moment.`
-  )
-
-  // 4. WORK — prepare content and publish to the channel. No try/catch.
-  const built = await buildChannelPayload(source)
+  // 3. WORK — prepare content and publish to the channel. No try/catch.
+  const built = await buildChannelPayload(conn, source)
   await publishToChannel(conn, channel.jid, built)
 
   // 5. DELIVER — confirm successful publication.

@@ -38,7 +38,34 @@ export async function videoToWebp(mediaBuffer, options = {}) {
   fs.writeFileSync(tmpIn, mediaBuffer)
 
   try {
-    // 950 KB stays safely inside WhatsApp's 1 MB animated sticker limit while preserving sharp 512x512 quality
+    // Unlimited original-quality mode (used by audio stickers, matching upstream elaina-baileys:
+    // no duration cap, no FPS downgrade, no size-budget compression pass).
+    if (options.unlimited) {
+      const quality = options.quality ?? 100
+      const videoFilter =
+        'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva420p,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+
+      await execFileAsync(FFMPEG_BIN, [
+        '-y',
+        '-i', tmpIn,
+        '-vf', videoFilter,
+        '-c:v', 'libwebp',
+        '-lossless', '0',
+        '-compression_level', '4',
+        '-quality', String(quality),
+        '-q:v', String(quality),
+        '-loop', '0',
+        '-preset', 'default',
+        '-an',
+        '-vsync', '0',
+        '-f', 'webp',
+        tmpOut
+      ])
+
+      return fs.readFileSync(tmpOut)
+    }
+
+    // Standard sticker mode: 950 KB ceiling for regular WhatsApp animated stickers
     const TARGET_MAX_BYTES = options.maxBytes || 950 * 1024
     const maxSeconds = options.maxSeconds || 8
     const baseQuality = options.quality ?? 75

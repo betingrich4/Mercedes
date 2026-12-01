@@ -1,7 +1,6 @@
 import axios from 'axios'
 import { createContext, runInContext } from 'node:vm'
 import { webcrypto } from 'node:crypto'
-import { getWaitMessage } from '../../utils/myfunction.js'
 
 // ── HTTP headers mimicking a real browser ──
 const BROWSER_HEADERS = {
@@ -59,8 +58,16 @@ async function getSignatureFunction() {
     fetch: async () => ({ json: async () => ({ msec: Date.now() / 1000 }) }),
     atob, btoa, TextDecoder, TextEncoder, Uint8Array, Array, String, Number,
     RegExp, Set, Error, TypeError, Promise, isNaN, parseInt, Date, Math, JSON,
-    setTimeout: (f, t) => setTimeout(f, t),
-    setInterval: (f, t) => setInterval(f, t),
+    setTimeout: (f, t) => {
+      const id = setTimeout(f, t)
+      if (id?.unref) id.unref()
+      return id
+    },
+    setInterval: (f, t) => {
+      const id = setInterval(f, t)
+      if (id?.unref) id.unref()
+      return id
+    },
     clearTimeout, clearInterval
   }
   ctx.window = ctx.self = ctx.globalThis = ctx.top = ctx.document = ctx.location = ctx.navigator = ctx
@@ -96,7 +103,11 @@ async function getSignatureFunction() {
   }
 
   const targetModule = requireModule(7027)
-  return targetModule.default || targetModule
+  const resolved = await (targetModule.default || targetModule)
+  if (typeof resolved !== 'function') {
+    throw new Error('Failed to resolve the sssinstagram payload signer function.')
+  }
+  return resolved
 }
 
 // ── Core: download media from an Instagram URL via sssinstagram API ──
@@ -195,13 +206,7 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     if (storyMatch) targetUrl = `https://www.instagram.com/stories/${storyMatch[1]}/`
   }
 
-  // 3. NOTIFY — this operation involves captcha solving + API calls, so it is slow.
-  await m.reply(
-    `*Downloading Media*\n\n` +
-    `Fetching media from Instagram. This may take a moment.`
-  )
-
-  // 4. WORK — fetch media from sssinstagram API. No try/catch; let failures throw.
+  // 3. WORK — fetch media from sssinstagram API. No try/catch; let failures throw.
   const { author, caption, media } = await fetchInstagramMedia(targetUrl)
 
   // 5. DELIVER — send each media item back.

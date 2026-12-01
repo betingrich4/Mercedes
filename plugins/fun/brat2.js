@@ -6,7 +6,6 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import { createSticker } from '../../utils/sticker.js'
-import { getWaitMessage } from '../../utils/myfunction.js'
 
 const execFileAsync = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -449,10 +448,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. NOTIFY — required for local canvas rendering & ffmpeg video generation.
-  await m.reply(getWaitMessage())
-
-  // 4. WORK — no try/catch. Let failures throw to executePlugin.
+  // 3. WORK — no try/catch. Let failures throw to executePlugin.
   const videoBuffer = await generateBratVideoBuffer({ text: text.trim() })
   const stickerBuffer = await createSticker(videoBuffer, {
     packname: 'habNoir',

@@ -2,27 +2,46 @@ import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 import logger from './utils/logger.js'
 import store from './utils/store.js'
 import { executePlugin } from './utils/errorHandler.js'
-import { smsg, getConfig, downloadMedia, cacheViewOnce } from './utils/myfunction.js'
+import { smsg, getConfig, cacheViewOnceMessage } from './utils/myfunction.js'
 
-const VIEWONCE_MEDIA_TYPES = ['imageMessage', 'videoMessage', 'audioMessage']
 const BOT_START_TIME = Date.now()
+let LAST_CONNECTED_AT = BOT_START_TIME
+const STALE_MESSAGE_MAX_AGE_MS = 20 * 1000
+const CLOCK_SKEW_TOLERANCE_MS = 2 * 1000
 
-// ─── CACHE VIEW-ONCE MEDIA ON ARRIVAL ─────────────────────────────────────────
-// WhatsApp revokes access to view-once media once opened by recipients,
-// so we download and cache its buffer in memory immediately on message ingress.
-async function cacheIncomingViewOnce(m) {
-  const type = m.type
-  if (!VIEWONCE_MEDIA_TYPES.includes(type)) return
+export function markSocketConnected() {
+  LAST_CONNECTED_AT = Date.now()
+}
 
+// Safely extract millisecond timestamp from number, string, bigint, or protobuf Long ({ low, high }).
+function extractTimestampMs(rawTs) {
+  if (rawTs == null) return 0
+  let sec = 0
+  if (typeof rawTs === 'number') {
+    sec = rawTs
+  } else if (typeof rawTs === 'bigint') {
+    sec = Number(rawTs)
+  } else if (typeof rawTs === 'string') {
+    sec = Number(rawTs)
+  } else if (typeof rawTs === 'object') {
+    if (typeof rawTs.toNumber === 'function') {
+      sec = rawTs.toNumber()
+    } else if (typeof rawTs.low === 'number') {
+      sec = rawTs.low >>> 0
+    }
+  }
+  if (!Number.isFinite(sec) || sec <= 0) return 0
+  return sec > 1e12 ? sec : sec * 1000
+}
+
+// ─── CACHE VIEW-ONCE MESSAGES ON ARRIVAL (ExtracViewOnceMessageTYPE) ──────────
+// Uses per-socket ExtracViewOnceMessageTYPE + SQLite write-through so all view-once
+// types (text, image, video, audio, ptv, document, sticker) remain extractable even
+// after being opened or across restarts.
+async function cacheIncomingViewOnce(sock, rawM, m) {
   try {
-    const mediaType = type.replace('Message', '')
-    const buffer = await downloadMedia(m.msg, mediaType)
-
-    cacheViewOnce(m.key.id, {
-      buffer,
-      mediaType,
-      mimetype: m.msg?.[type]?.mimetype,
-      caption: m.msg?.[type]?.caption || '',
+    await cacheViewOnceMessage(sock, {
+      ...rawM,
       sender: m.sender,
       chat: m.chat
     })
@@ -50,18 +69,19 @@ export async function handleMessages(sock, rawM, plugins) {
   // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD) ──────────────────────────────────
   // Must run before the offline-sync timestamp guard below, otherwise view-once
   // media delivered while the server was down is discarded and never cached.
-  if (m.isViewOnce && !m.isFromMe) {
-    await cacheIncomingViewOnce(m)
+  if (m.isViewOnce) {
+    await cacheIncomingViewOnce(sock, rawM, m)
   }
 
-  const msgTimestamp = Number(rawM.messageTimestamp || 0) * 1000
-  if (msgTimestamp > 0) {
-    const now = Date.now()
-    // Ignore messages sent prior to bot startup (offline history synchronization)
-    if (msgTimestamp < BOT_START_TIME - 15000) return
-    // Ignore buffered messages delayed for more than 60 seconds
-    if (now - msgTimestamp > 60000) return
-  }
+  const msgTimestamp = extractTimestampMs(rawM.messageTimestamp)
+  if (!msgTimestamp) return
+
+  const now = Date.now()
+  const readyCutoff = Math.max(BOT_START_TIME, LAST_CONNECTED_AT) - CLOCK_SKEW_TOLERANCE_MS
+  // Ignore messages sent prior to bot startup or latest reconnect (offline backlog / lag replay)
+  if (msgTimestamp < readyCutoff) return
+  // Ignore buffered messages delayed by more than 20 seconds due to unstable network
+  if (now - msgTimestamp > STALE_MESSAGE_MAX_AGE_MS) return
 
   let groupMetadata = null
   let isAdmin = false
@@ -216,5 +236,6 @@ export async function handleMessages(sock, rawM, plugins) {
 }
 
 export default {
-  handleMessages
+  handleMessages,
+  markSocketConnected
 }

@@ -1,15 +1,36 @@
 // ─── SUPPRESS NOISY LIBSIGNAL SESSION DUMPS ──────────────────────────────────
-const originalConsoleLog = console.log
-console.log = (...args) => {
-  const firstArg = typeof args[0] === 'string' ? args[0] : ''
-  if (
-    firstArg.includes('Closing open session in favor of incoming prekey bundle') ||
-    firstArg.includes('Closing session: SessionEntry') ||
-    firstArg.includes('SessionEntry {')
-  ) {
-    return
+const LIBSIGNAL_NOISE_PATTERNS = [
+  'Closing session:',
+  'Opening session:',
+  'Removing old closed session:',
+  'Session already closed',
+  'Session already open',
+  'Closing open session in favor of incoming prekey bundle',
+  'Decrypted message with closed session.',
+  'Migrating session to:',
+  'Failed to decrypt message with any known session',
+  'Session error:',
+  'SessionEntry {'
+]
+
+const isLibsignalNoise = (args) => {
+  for (const arg of args) {
+    if (typeof arg === 'string' && LIBSIGNAL_NOISE_PATTERNS.some((p) => arg.includes(p))) {
+      return true
+    }
+    if (arg && typeof arg === 'object' && arg.constructor?.name === 'SessionEntry') {
+      return true
+    }
   }
-  originalConsoleLog(...args)
+  return false
+}
+
+for (const method of ['log', 'info', 'warn', 'error']) {
+  const original = console[method].bind(console)
+  console[method] = (...args) => {
+    if (isLibsignalNoise(args)) return
+    original(...args)
+  }
 }
 
 import makeWASocket, {
@@ -28,8 +49,8 @@ import logger from './utils/logger.js'
 import store from './utils/store.js'
 import crmstore from './utils/crmstore.js'
 import { initGlobalErrorTrap } from './utils/errorHandler.js'
-import { handleMessages } from './handler.js'
-import { pruneViewOnceCache } from './utils/myfunction.js'
+import { handleMessages, markSocketConnected } from './handler.js'
+import { pruneViewOnceCache, detectViewOnce, cacheViewOnceMessage } from './utils/myfunction.js'
 import ffmpeg from 'fluent-ffmpeg'
 import ffmpegPath from 'ffmpeg-static'
 
@@ -143,10 +164,12 @@ async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneN
     }
 
     if (connection === 'open') {
+      markSocketConnected()
       const botJid = jidNormalizedUser(sock.user.id)
       logger.connected(botJid)
       logger.success(`habNoir Core ready with [${plugins.size}] mounted plugins.`)
       store.pruneSessionKeys().catch(() => {})
+      store.pruneProcessedMessages()
       startGempaWatcher(sock)
     }
 
@@ -190,7 +213,15 @@ async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneN
 
   // Messages Event Listener
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return
+    if (type !== 'notify') {
+      // Cache view-once messages synced via append (e.g., sent from linked phone)
+      for (const m of messages) {
+        if (m?.message && detectViewOnce(m)) {
+          cacheViewOnceMessage(sock, m).catch(() => {})
+        }
+      }
+      return
+    }
 
     for (const m of messages) {
       if (!m.message && !m.key?.isViewOnce) continue
@@ -272,9 +303,12 @@ async function main() {
   await loadPlugins()
   logger.success(`Plugin subsystem loaded. Total: ${plugins.size} plugins active.\n`)
 
-  // Periodically prune view-once media cache and stale signal pre-keys
+  // Periodically prune view-once media cache, processed message IDs, and stale signal pre-keys
   setInterval(pruneViewOnceCache, 15 * 60 * 1000)
-  setInterval(() => store.pruneSessionKeys().catch(() => {}), 60 * 60 * 1000)
+  setInterval(() => {
+    store.pruneSessionKeys().catch(() => {})
+    store.pruneProcessedMessages()
+  }, 60 * 60 * 1000)
 
   // Retrieve authentication state directly from SQLite store
   const { state, saveCreds, clearAuth } = await store.getAuthState()

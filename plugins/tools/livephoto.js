@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import { prepareWAMessageMedia, generateWAMessageFromContent } from '@rexxhayanasi/elaina-baileys'
-import { downloadMedia, getWaitMessage } from '../../utils/myfunction.js'
+import { downloadMedia } from '../../utils/myfunction.js'
 
 const execFileAsync = promisify(execFile)
 const FFMPEG_BIN = ffmpegPath || 'ffmpeg'
@@ -78,10 +78,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 3. NOTIFY — required for video downloading, thumbnail extraction, and media upload.
-  await m.reply(getWaitMessage())
-
-  // 4. WORK — no try/catch. Let failures throw to executePlugin.
+  // 3. WORK — no try/catch. Let failures throw to executePlugin.
   const rawVideoBuffer = await downloadMedia(targetMsg, 'video')
   const videoBuffer = await optimizeVideoForLivePhoto(rawVideoBuffer)
   const thumbBuffer = await extractFirstFrame(videoBuffer)

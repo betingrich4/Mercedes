@@ -1,8 +1,11 @@
-import {
+import * as baileys from '@rexxhayanasi/elaina-baileys'
+const {
+  proto,
   normalizeMessageContent,
   getContentType,
-  jidNormalizedUser
-} from '@rexxhayanasi/elaina-baileys'
+  jidNormalizedUser,
+  downloadContentFromMessage
+} = baileys
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,16 +28,6 @@ export function getConfig() {
       prefix: { multi: true, single: '!', list: ['!', '.', '/', '#'] }
     }
   }
-}
-
-export function getWaitMessage() {
-  const config = getConfig()
-  const waitMessages = config.messages?.wait
-  if (Array.isArray(waitMessages) && waitMessages.length > 0) {
-    const randomIndex = Math.floor(Math.random() * waitMessages.length)
-    return waitMessages[randomIndex]
-  }
-  return '⏳ Processing your request. Please wait...'
 }
 
 export function formatRuntime(seconds) {
@@ -72,8 +65,6 @@ function getBaileysPkgInfo() {
   cachedBaileysPkg = { name: '@rexxhayanasi/elaina-baileys', version: 'Latest' }
   return cachedBaileysPkg
 }
-
-import { downloadContentFromMessage } from '@rexxhayanasi/elaina-baileys'
 
 /**
  * Downloads media buffer from message node (handles both raw node and parent wrappers)
@@ -118,43 +109,261 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
   return buffer
 }
 
-// ─── VIEW-ONCE MEDIA CACHE ────────────────────────────────────────────────────
-// Menyimpan buffer media view-once sesaat setelah diterima, supaya masih bisa
-// diambil lewat command meskipun pesan aslinya sudah "dibuka"/dihapus di WA.
-// Write-through ke SQLite (store.saveViewOnce) agar cache selamat dari restart.
-const viewOnceCache = new Map()
-const VIEWONCE_TTL = 60 * 60 * 1000 // 1 jam (RAM layer)
-const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000 // 24 jam (SQLite layer)
+// ─── VIEW-ONCE EXTRACTOR (ELAINA-BAILEYS ExtracViewOnceMessageTYPE + SQLITE) ─
+// Uses upstream ExtracViewOnceMessageTYPE per socket with SQLite write-through
+// persistence (survives restarts) and extended type support for all view-once types:
+// text, image, video, audio, ptv (video note), document, and sticker.
+const VIEWONCE_TTL = 60 * 60 * 1000 // 1 hour (RAM layer per socket)
+const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000 // 24 hours (SQLite layer)
+const EXTRA_VIEWONCE_MEDIA = {
+  ptvMessage: { mediaType: 'ptv', downloadType: 'video' },
+  documentMessage: { mediaType: 'document', downloadType: 'document' },
+  stickerMessage: { mediaType: 'sticker', downloadType: 'sticker' }
+}
+
+// Compatible local fallback when node_modules is on an older elaina-baileys build before commit 369b6ea.
+class FallbackExtracViewOnceMessageTYPE {
+  #cache = new Map()
+  #ttl
+  #download
+
+  constructor(options = {}) {
+    this.#ttl = options.ttl ?? VIEWONCE_TTL
+    this.#download = options.download || downloadContentFromMessage
+  }
+
+  #cacheKey(input) {
+    const id = input?.key?.id
+    if (!id) return null
+    return `${input.key?.remoteJid || input.chat || ''}:${id}`
+  }
+
+  async #read(input) {
+    const content = getMessageContent(input)
+    const info = {
+      sender: input?.sender || input?.key?.participant || null,
+      chat: input?.chat || input?.key?.remoteJid || null
+    }
+    const text = content?.conversation || content?.extendedTextMessage?.text
+    if (text) return { mediaType: 'text', text, ...info }
+
+    const standardTypes = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio' }
+    const type = Object.keys(standardTypes).find((k) => content?.[k])
+    if (!type) throw new Error('View-once payload is unavailable or unsupported')
+
+    const node = content[type]
+    if (!node.directPath && !node.url) throw new Error('View-once media has no directPath or URL')
+
+    const mediaType = standardTypes[type]
+    const stream = await this.#download(node, mediaType)
+    const chunks = []
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+
+    return {
+      mediaType,
+      buffer: Buffer.concat(chunks),
+      mimetype: node.mimetype || undefined,
+      caption: node.caption || '',
+      ...info
+    }
+  }
+
+  async cacheIncoming(input) {
+    if (!detectViewOnce(input) || input?.key?.fromMe) return null
+    const result = await this.#read(input)
+    const key = this.#cacheKey(input)
+    if (key) this.#cache.set(key, { ...result, cachedAt: Date.now() })
+    return result
+  }
+
+  get(input) {
+    const key = this.#cacheKey(input)
+    if (!key) return null
+    const entry = this.#cache.get(key)
+    if (!entry) return null
+    if (Date.now() - entry.cachedAt >= this.#ttl) {
+      this.#cache.delete(key)
+      return null
+    }
+    return entry
+  }
+
+  async extract(input) {
+    const cached = this.get(input)
+    if (cached) return cached
+    if (!detectViewOnce(input)) throw new Error('Message is not view-once')
+    return this.#read(input)
+  }
+
+  prune() {
+    const now = Date.now()
+    for (const [key, entry] of this.#cache) {
+      if (now - entry.cachedAt >= this.#ttl) this.#cache.delete(key)
+    }
+  }
+
+  clear() {
+    this.#cache.clear()
+  }
+}
+
+const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || FallbackExtracViewOnceMessageTYPE
+const socketViewOnceExtractors = new WeakMap()
+const activeExtractors = new Set()
+const defaultExtractor = new ViewOnceExtractorClass({ ttl: VIEWONCE_TTL })
+activeExtractors.add(defaultExtractor)
+
+export function getViewOnceExtractor(sock) {
+  if (!sock || typeof sock !== 'object') return defaultExtractor
+  let extractor = socketViewOnceExtractors.get(sock)
+  if (!extractor) {
+    extractor = new ViewOnceExtractorClass({ ttl: VIEWONCE_TTL })
+    socketViewOnceExtractors.set(sock, extractor)
+    activeExtractors.add(extractor)
+  }
+  return extractor
+}
+
+// Read non-standard view-once media types (ptv, document, sticker) when not handled by standard text/image/video/audio.
+async function readExtendedViewOnce(input) {
+  const content = getMessageContent(input)
+  if (!content || typeof content !== 'object') return null
+
+  const extraKey = Object.keys(EXTRA_VIEWONCE_MEDIA).find((key) => content[key])
+  if (!extraKey) return null
+
+  const { mediaType, downloadType } = EXTRA_VIEWONCE_MEDIA[extraKey]
+  const node = content[extraKey]
+  if (!node.directPath && !node.url) {
+    throw new Error('View-once media has no directPath or URL')
+  }
+
+  const buffer = await downloadMedia({ [extraKey]: node }, downloadType)
+  return {
+    mediaType,
+    buffer,
+    mimetype: node.mimetype || undefined,
+    caption: node.caption || '',
+    fileName: node.fileName || node.title || undefined,
+    isAnimated: Boolean(node.isAnimated),
+    isLottie: Boolean(node.isLottie),
+    sender: input?.sender || input?.key?.participant || null,
+    chat: input?.chat || input?.key?.remoteJid || null
+  }
+}
+
+export async function cacheViewOnceMessage(sock, rawMessage) {
+  if (!rawMessage || !detectViewOnce(rawMessage)) return null
+
+  const extractor = getViewOnceExtractor(sock)
+  let result = null
+
+  try {
+    // Upstream cacheIncoming skips fromMe:true; extract directly for self-sent/linked-device view-once
+    result = rawMessage?.key?.fromMe
+      ? await extractor.extract(rawMessage)
+      : await extractor.cacheIncoming(rawMessage)
+  } catch (err) {
+    result = await readExtendedViewOnce(rawMessage)
+    if (!result) throw err
+  }
+
+  if (result && rawMessage.key?.id) {
+    store.saveViewOnce(rawMessage.key.id, result)
+  }
+
+  return result
+}
+
+async function extractFromSingleSource(extractor, source) {
+  try {
+    return await extractor.extract(source)
+  } catch (err) {
+    if (detectViewOnce(source)) {
+      const extended = await readExtendedViewOnce(source)
+      if (extended) return extended
+    }
+    throw err
+  }
+}
+
+export async function extractViewOnceMessage(sock, target) {
+  if (!target) throw new Error('No view-once target message provided')
+
+  const extractor = getViewOnceExtractor(sock)
+
+  // Layer 1: Per-socket ExtracViewOnceMessageTYPE RAM cache
+  const fromRam = extractor.get(target)
+  if (fromRam) return fromRam
+
+  // Layer 2: Persistent SQLite viewonce table (survives restarts & LID/PN JID differences)
+  const stanzaId = target?.key?.id
+  if (stanzaId) {
+    const fromDb = store.getViewOnce(stanzaId)
+    if (fromDb && Date.now() - fromDb.cachedAt <= VIEWONCE_DB_TTL) {
+      return fromDb
+    }
+  }
+
+  // Layer 3: Direct extraction from target / quotedMessage
+  try {
+    const extracted = await extractFromSingleSource(extractor, target)
+    if (extracted && stanzaId) {
+      store.saveViewOnce(stanzaId, extracted)
+    }
+    return extracted
+  } catch (directErr) {
+    // Layer 4: Recover full original message (with directPath/url/mediaKey) from SQLite messages table
+    // when WhatsApp stripped media pointers from contextInfo.quotedMessage.
+    if (stanzaId) {
+      const chatJid = target?.key?.remoteJid || target?.chat || ''
+      const storedRaw =
+        (chatJid ? await store.loadMessage(chatJid, stanzaId) : undefined) ||
+        (await store.loadMessageById(stanzaId))
+
+      if (storedRaw) {
+        const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(storedRaw) : storedRaw
+        const recovered = {
+          key: { ...(target.key || {}), id: stanzaId, remoteJid: chatJid, isViewOnce: true },
+          isViewOnce: true,
+          message: hydrated,
+          sender: target.sender || null,
+          chat: chatJid || null
+        }
+        const extracted = await extractFromSingleSource(extractor, recovered)
+        if (extracted) {
+          store.saveViewOnce(stanzaId, extracted)
+          return extracted
+        }
+      }
+    }
+
+    throw directErr
+  }
+}
 
 export function cacheViewOnce(id, payload) {
-  if (!id) return
-  viewOnceCache.set(id, { ...payload, cachedAt: Date.now() })
+  if (!id || !payload) return
   store.saveViewOnce(id, payload)
 }
 
-export function getViewOnceCache(id) {
+export function getViewOnceCache(id, sock = null, chat = '') {
   if (!id) return null
-  const entry = viewOnceCache.get(id)
-  if (entry) {
-    if (Date.now() - entry.cachedAt > VIEWONCE_TTL) {
-      viewOnceCache.delete(id)
-    } else {
-      return entry
-    }
+  if (sock) {
+    const fromExtractor = getViewOnceExtractor(sock).get({ key: { id, remoteJid: chat } })
+    if (fromExtractor) return fromExtractor
   }
-  // RAM miss / expired → fall back to persistent SQLite cache
   const row = store.getViewOnce(id)
   if (!row) return null
   if (Date.now() - row.cachedAt > VIEWONCE_DB_TTL) return null
-  const restored = { ...row, cachedAt: Date.now() }
-  viewOnceCache.set(id, restored)
-  return restored
+  return row
 }
 
 export function pruneViewOnceCache() {
-  const now = Date.now()
-  for (const [id, entry] of viewOnceCache.entries()) {
-    if (now - entry.cachedAt > VIEWONCE_TTL) viewOnceCache.delete(id)
+  for (const extractor of activeExtractors) {
+    try {
+      extractor.prune()
+    } catch {}
   }
   try {
     store.pruneViewOnce(VIEWONCE_DB_TTL)
@@ -379,7 +588,7 @@ export async function convertToGifVideo(inputPath, outputPath) {
 }
 
 export function detectViewOnce(rawMessage) {
-  if (!rawMessage) return false
+  if (!rawMessage || typeof rawMessage !== 'object') return false
   if (rawMessage.key?.isViewOnce === true || rawMessage.isViewOnce === true) return true
 
   const msg = rawMessage.message || rawMessage.msg || rawMessage
@@ -387,6 +596,20 @@ export function detectViewOnce(rawMessage) {
 
   if (msg.viewOnceMessage || msg.viewOnceMessageV2 || msg.viewOnceMessageV2Extension) return true
   if (msg.ephemeralMessage?.message) return detectViewOnce(msg.ephemeralMessage.message)
+
+  const unwrapped = getMessageContent(msg)
+  const checkKeys = [
+    'imageMessage',
+    'videoMessage',
+    'audioMessage',
+    'extendedTextMessage',
+    'ptvMessage',
+    'documentMessage',
+    'stickerMessage'
+  ]
+  if (checkKeys.some((k) => unwrapped?.[k]?.viewOnce === true || unwrapped?.[k]?.viewOnce === 1)) {
+    return true
+  }
 
   try {
     const str = JSON.stringify(msg)
@@ -467,6 +690,9 @@ export function smsg(sock, m) {
   if (context && context.quotedMessage) {
     const quotedRaw = getMessageContent(context.quotedMessage) || {}
     const quotedType = getContentType(quotedRaw) || Object.keys(quotedRaw || {})[0]
+    const quotedIsViewOnce =
+      detectViewOnce(context.quotedMessage) ||
+      Boolean(context.stanzaId && getViewOnceCache(context.stanzaId, sock, m.chat))
 
     m.quoted = {
       key: {
@@ -475,11 +701,12 @@ export function smsg(sock, m) {
         id: context.stanzaId,
         participant: context.participant
       },
+      chat: m.chat,
       sender: jidNormalizedUser(context.participant),
       senderNumber: context.participant ? context.participant.replace(/[^0-9]/g, '') : '',
       msg: quotedRaw,
       type: quotedType,
-      isViewOnce: detectViewOnce(context.quotedMessage),
+      isViewOnce: quotedIsViewOnce,
       text:
         quotedRaw?.conversation ||
         quotedRaw?.extendedTextMessage?.text ||
@@ -529,8 +756,10 @@ export default {
   convertToGifVideo,
   downloadMedia,
   fetchBuffer,
+  getViewOnceExtractor,
+  cacheViewOnceMessage,
+  extractViewOnceMessage,
   cacheViewOnce,
   getViewOnceCache,
-  pruneViewOnceCache,
-  getWaitMessage
+  pruneViewOnceCache
 }
