@@ -1,9 +1,16 @@
 import {
+  proto,
+  prepareWAMessageMedia,
+  generateWAMessageFromContent
+} from '@rexxhayanasi/elaina-baileys'
+import {
   downloadMedia,
   convertBufferToPtt,
-  getViewOnceCache
+  getViewOnceCache,
+  getMessageContent
 } from '../../utils/myfunction.js'
 import { createSticker } from '../../utils/sticker.js'
+import store from '../../utils/store.js'
 
 const CHANNEL_URL_REGEX = /(?:https?:\/\/)?(?:www\.)?(?:whatsapp\.com|wa\.me)\/channel\/([A-Za-z0-9_-]+)/i
 const CHANNEL_JID_REGEX = /^(\d{10,25})@newsletter$/i
@@ -133,7 +140,12 @@ function inspectSourceContent(m, extraText) {
       return { kind: 'document', msg: qMsg, node: qMsg.documentMessage, caption: extraText || qMsg.documentMessage.caption || '' }
     }
     if (qMsg.stickerMessage) {
-      return { kind: 'sticker', msg: qMsg, node: qMsg.stickerMessage }
+      return {
+        kind: 'sticker',
+        msg: qMsg,
+        node: qMsg.stickerMessage,
+        quotedKey: m.quoted.key
+      }
     }
     if (qMsg.audioMessage) {
       return { kind: 'audio', msg: qMsg, node: qMsg.audioMessage }
@@ -247,11 +259,59 @@ async function buildChannelPayload(source) {
 
   if (source.kind === 'sticker') {
     const isLottie = Boolean(node.isLottie) || node.mimetype === 'application/was'
+    let stickerBuffer = rawBuffer
+    let stickerMimetype = node.mimetype || 'image/webp'
+    let isAnimated = true
+
+    if (isLottie) {
+      stickerMimetype = node.mimetype || 'application/was'
+    } else {
+      // Normalize non-WebP buffers into valid WebP; preserve original WebP for static, animated, and avatar stickers.
+      stickerBuffer = isWebPBuffer(rawBuffer) ? rawBuffer : await createSticker(rawBuffer)
+      isAnimated = Boolean(node.isAnimated) || isAnimatedWebP(stickerBuffer)
+      stickerMimetype = 'image/webp'
+    }
+
+    // Check whether this sticker carries an embedded audio track (audioStickerMessage).
+    // If WhatsApp stripped audioMessage inside quotedMessage, recover it from the SQLite message store.
+    let audioNode = node.audioMessage || null
+    if (!audioNode && source.quotedKey?.id && source.quotedKey?.remoteJid) {
+      const storedRaw = await store.loadMessage(source.quotedKey.remoteJid, source.quotedKey.id)
+      const hydrated = storedRaw ? proto.Message.fromObject(storedRaw) : null
+      const storedContent = getMessageContent(hydrated)
+      if (storedContent?.stickerMessage?.audioMessage) {
+        audioNode = storedContent.stickerMessage.audioMessage
+      }
+    }
+
+    if (audioNode && (audioNode.directPath || audioNode.url)) {
+      const rawAudio = await downloadMedia({ audioMessage: audioNode }, 'audio')
+      const ptt = await convertBufferToPtt(rawAudio)
+
+      return {
+        isAudioSticker: true,
+        stickerBuffer,
+        audioBuffer: ptt.buffer,
+        stickerOptions: {
+          mimetype: stickerMimetype,
+          isAnimated,
+          ...(isLottie ? { isLottie: true } : {}),
+          width: node.width || 512,
+          height: node.height || 512
+        },
+        audioOptions: {
+          mimetype: 'audio/ogg; codecs=opus',
+          seconds: ptt.seconds || audioNode.seconds || 0
+        },
+        label: 'Audio Sticker'
+      }
+    }
+
     if (isLottie) {
       return {
         payload: {
-          sticker: rawBuffer,
-          mimetype: node.mimetype || 'application/was',
+          sticker: stickerBuffer,
+          mimetype: stickerMimetype,
           isAnimated: true,
           isLottie: true,
           width: node.width || 512,
@@ -260,10 +320,6 @@ async function buildChannelPayload(source) {
         label: 'Sticker (Lottie)'
       }
     }
-
-    // Normalize non-WebP buffers into valid WebP; preserve original WebP for static, animated, and avatar stickers.
-    const stickerBuffer = isWebPBuffer(rawBuffer) ? rawBuffer : await createSticker(rawBuffer)
-    const isAnimated = Boolean(node.isAnimated) || isAnimatedWebP(stickerBuffer)
 
     return {
       payload: {
@@ -293,6 +349,57 @@ async function buildChannelPayload(source) {
   }
 
   throw new Error(`Unsupported content kind: ${source.kind}`)
+}
+
+// Publish either standard content or an audioStickerMessage to the target channel.
+async function publishToChannel(conn, channelJid, built) {
+  if (!built.isAudioSticker) {
+    return await conn.sendMessage(channelJid, built.payload)
+  }
+
+  if (typeof conn.sendStAudioMessage === 'function') {
+    return await conn.sendStAudioMessage(channelJid, {
+      sticker: built.stickerBuffer,
+      audio: built.audioBuffer,
+      stickerOptions: built.stickerOptions,
+      audioOptions: built.audioOptions
+    })
+  }
+
+  const uploadOpts = {
+    upload: conn.waUploadToServer,
+    jid: channelJid
+  }
+
+  const [stickerMedia, audioMedia] = await Promise.all([
+    prepareWAMessageMedia(
+      {
+        sticker: built.stickerBuffer,
+        ...built.stickerOptions
+      },
+      uploadOpts
+    ),
+    prepareWAMessageMedia(
+      {
+        audio: built.audioBuffer,
+        ...built.audioOptions,
+        ptt: false
+      },
+      uploadOpts
+    )
+  ])
+
+  stickerMedia.stickerMessage.stickerSentTs = Date.now()
+  stickerMedia.stickerMessage.audioMessage = audioMedia.audioMessage
+
+  const fullMsg = generateWAMessageFromContent(
+    channelJid,
+    { audioStickerMessage: { message: stickerMedia } },
+    { userJid: conn.user.id }
+  )
+
+  await conn.relayMessage(channelJid, fullMsg.message, { messageId: fullMsg.key.id })
+  return fullMsg
 }
 
 const handler = async (m, { conn, args, command, usedPrefix }) => {
@@ -352,13 +459,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 3. NOTIFY — required before channel verification, media processing, and upload.
-  await m.reply(
-    `*Pushing to Channel*\n\n` +
-    `Verifying channel admin access and preparing content for delivery. This may take a moment.`
-  )
-
-  // 4. WORK — verify channel admin permission, prepare content, and publish. No try/catch.
+  // Verify channel existence, active state, and bot admin role before notifying or processing media.
   const channel = await resolveChannelAccess(conn, target)
 
   if (!channel.found) {
@@ -389,8 +490,15 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  const { payload, label } = await buildChannelPayload(source)
-  await conn.sendMessage(channel.jid, payload)
+  // 3. NOTIFY — required before media downloading, conversion, and channel upload.
+  await m.reply(
+    `*Pushing to Channel*\n\n` +
+    `Preparing and publishing your content to the channel. This may take a moment.`
+  )
+
+  // 4. WORK — prepare content and publish to the channel. No try/catch.
+  const built = await buildChannelPayload(source)
+  await publishToChannel(conn, channel.jid, built)
 
   // 5. DELIVER — confirm successful publication.
   return await m.reply(
@@ -399,7 +507,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     `- Channel : ${channel.name}\n` +
     `- ID      : ${channel.jid}\n` +
     `- Role    : ${channel.role}\n` +
-    `- Type    : ${label}`
+    `- Type    : ${built.label}`
   )
 }
 

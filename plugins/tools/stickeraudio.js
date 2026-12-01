@@ -207,6 +207,9 @@ async function dispatchAudioSticker(conn, m, visual, audio) {
   )
 
   await conn.relayMessage(m.chat, fullMsg.message, { messageId: fullMsg.key.id })
+  if (typeof conn.upsertMessage === 'function') {
+    await conn.upsertMessage(fullMsg, 'append')
+  }
   return fullMsg
 }
 
