@@ -135,7 +135,7 @@ async function prepareVisualSticker(visualSource) {
   }
 
   const isVideo = visualSource.kind === 'video' || visualSource.kind === 'ptv'
-  const stickerBuffer = await createSticker(rawBuffer, { isVideo })
+  const stickerBuffer = await createSticker(rawBuffer, { isVideo, quality: 100 })
   return {
     stickerBuffer,
     isAnimated: isVideo || isAnimatedWebP(stickerBuffer),

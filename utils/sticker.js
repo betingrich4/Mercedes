@@ -26,9 +26,9 @@ export async function imageToWebp(mediaBuffer) {
 }
 
 /**
- * Encodes a WhatsApp-compliant 512x512 animated WebP using libwebp_anim + RGBA alpha padding.
- * Caps visual loop duration and adapts FPS/quality so output stays safely under WhatsApp's
- * 500 KB animated sticker decoder limit (preventing blurry/corrupted frames on mobile clients).
+ * Encodes a WhatsApp-compliant 512x512 animated WebP using full-frame libwebp + yuva420p alpha.
+ * Full-canvas 512x512 ANMF frames avoid libwebp_anim sub-rectangle delta seams/block artifacts,
+ * while adaptive duration/fps passes keep output safely under WhatsApp's 950 KB sticker limit.
  */
 export async function videoToWebp(mediaBuffer, options = {}) {
   const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
@@ -41,32 +41,41 @@ export async function videoToWebp(mediaBuffer, options = {}) {
     // 950 KB stays safely inside WhatsApp's 1 MB animated sticker limit while preserving sharp 512x512 quality
     const TARGET_MAX_BYTES = options.maxBytes || 950 * 1024
     const maxSeconds = options.maxSeconds || 8
+    const baseQuality = options.quality ?? 75
 
-    // Keep full 512x512 resolution and high q:v (>= 45) to avoid blur or macroblocking;
-    // trim loop duration/fps first if a complex video exceeds the 950 KB ceiling.
-    const passes = [
-      { fps: 15, quality: 75, seconds: maxSeconds },
-      { fps: 14, quality: 65, seconds: maxSeconds },
-      { fps: 12, quality: 55, seconds: Math.min(maxSeconds, 6) },
-      { fps: 10, quality: 45, seconds: Math.min(maxSeconds, 5) }
-    ]
+    // Keep full 512x512 frames and target quality (e.g. q:v 100 for audio stickers);
+    // step down loop duration/fps first if a complex video exceeds the 950 KB ceiling.
+    const passes = baseQuality >= 95
+      ? [
+          { fps: 15, quality: 100, seconds: maxSeconds },
+          { fps: 12, quality: 100, seconds: Math.min(maxSeconds, 6) },
+          { fps: 10, quality: 100, seconds: Math.min(maxSeconds, 5) },
+          { fps: 10, quality: 85, seconds: Math.min(maxSeconds, 4) }
+        ]
+      : [
+          { fps: 15, quality: baseQuality, seconds: maxSeconds },
+          { fps: 14, quality: Math.max(baseQuality - 10, 55), seconds: maxSeconds },
+          { fps: 12, quality: Math.max(baseQuality - 20, 48), seconds: Math.min(maxSeconds, 6) },
+          { fps: 10, quality: 45, seconds: Math.min(maxSeconds, 5) }
+        ]
 
     const runEncode = async ({ fps, quality, seconds }) => {
       const videoFilter =
-        `format=rgba,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+        `scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},format=yuva420p,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
 
       await execFileAsync(FFMPEG_BIN, [
         '-y',
         '-i', tmpIn,
         '-t', String(seconds),
         '-vf', videoFilter,
-        '-c:v', 'libwebp_anim',
+        '-c:v', 'libwebp',
         '-lossless', '0',
-        '-compression_level', '6',
+        '-compression_level', '4',
         '-q:v', String(quality),
         '-loop', '0',
-        '-preset', 'picture',
+        '-preset', 'default',
         '-an',
+        '-vsync', '0',
         '-f', 'webp',
         tmpOut
       ])
