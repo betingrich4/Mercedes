@@ -38,22 +38,22 @@ export async function videoToWebp(mediaBuffer, options = {}) {
   fs.writeFileSync(tmpIn, mediaBuffer)
 
   try {
-    // 500 KB target ensures smooth, non-corrupted animated WebP playback across Android, iOS, and Web
-    const TARGET_MAX_BYTES = options.maxBytes || 490 * 1024
+    // 950 KB stays safely inside WhatsApp's 1 MB animated sticker limit while preserving sharp 512x512 quality
+    const TARGET_MAX_BYTES = options.maxBytes || 950 * 1024
     const maxSeconds = options.maxSeconds || 8
 
+    // Keep full 512x512 resolution and high q:v (>= 45) to avoid blur or macroblocking;
+    // trim loop duration/fps first if a complex video exceeds the 950 KB ceiling.
     const passes = [
-      { fps: 12, quality: 60, seconds: maxSeconds, size: 512 },
-      { fps: 10, quality: 45, seconds: maxSeconds, size: 512 },
-      { fps: 10, quality: 32, seconds: Math.min(maxSeconds, 6), size: 512 },
-      { fps: 8, quality: 25, seconds: Math.min(maxSeconds, 5), size: 384 }
+      { fps: 15, quality: 75, seconds: maxSeconds },
+      { fps: 14, quality: 65, seconds: maxSeconds },
+      { fps: 12, quality: 55, seconds: Math.min(maxSeconds, 6) },
+      { fps: 10, quality: 45, seconds: Math.min(maxSeconds, 5) }
     ]
 
-    const runEncode = async ({ fps, quality, seconds, size }) => {
+    const runEncode = async ({ fps, quality, seconds }) => {
       const videoFilter =
-        size === 512
-          ? `format=rgba,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
-          : `format=rgba,scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+        `format=rgba,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
 
       await execFileAsync(FFMPEG_BIN, [
         '-y',
@@ -62,10 +62,10 @@ export async function videoToWebp(mediaBuffer, options = {}) {
         '-vf', videoFilter,
         '-c:v', 'libwebp_anim',
         '-lossless', '0',
-        '-compression_level', '4',
+        '-compression_level', '6',
         '-q:v', String(quality),
         '-loop', '0',
-        '-preset', 'default',
+        '-preset', 'picture',
         '-an',
         '-f', 'webp',
         tmpOut
