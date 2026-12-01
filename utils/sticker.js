@@ -21,15 +21,16 @@ export async function imageToWebp(mediaBuffer) {
       fit: 'contain',
       background: { r: 0, g: 0, b: 0, alpha: 0 }
     })
-    .webp({ quality: 75 })
+    .webp({ quality: 80 })
     .toBuffer()
 }
 
 /**
- * Encodes crisp 15 FPS animated WebP at full 512x512 scale
- * Preserves high visual fidelity while staying safely under WhatsApp 1MB chat limit
+ * Encodes a WhatsApp-compliant 512x512 animated WebP using libwebp_anim + RGBA alpha padding.
+ * Caps visual loop duration and adapts FPS/quality so output stays safely under WhatsApp's
+ * 500 KB animated sticker decoder limit (preventing blurry/corrupted frames on mobile clients).
  */
-export async function videoToWebp(mediaBuffer) {
+export async function videoToWebp(mediaBuffer, options = {}) {
   const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
   const tmpIn = path.join(os.tmpdir(), `stick_in_${uniqueId}.mp4`)
   const tmpOut = path.join(os.tmpdir(), `stick_out_${uniqueId}.webp`)
@@ -37,55 +38,58 @@ export async function videoToWebp(mediaBuffer) {
   fs.writeFileSync(tmpIn, mediaBuffer)
 
   try {
-    // Safe WhatsApp sticker size threshold (950 KB out of 1 MB limit)
-    const MAX_ALLOWED_BYTES = 950 * 1024
+    // 500 KB target ensures smooth, non-corrupted animated WebP playback across Android, iOS, and Web
+    const TARGET_MAX_BYTES = options.maxBytes || 490 * 1024
+    const maxSeconds = options.maxSeconds || 8
 
-    // Execution helper: Flat 15 FPS, full 512x512 scale with crisp Lanczos filter
-    const runEncode = async (quality) => {
-      const videoFilter = 'scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=15,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+    const passes = [
+      { fps: 12, quality: 60, seconds: maxSeconds, size: 512 },
+      { fps: 10, quality: 45, seconds: maxSeconds, size: 512 },
+      { fps: 10, quality: 32, seconds: Math.min(maxSeconds, 6), size: 512 },
+      { fps: 8, quality: 25, seconds: Math.min(maxSeconds, 5), size: 384 }
+    ]
+
+    const runEncode = async ({ fps, quality, seconds, size }) => {
+      const videoFilter =
+        size === 512
+          ? `format=rgba,scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+          : `format=rgba,scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,fps=${fps},pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000`
+
       await execFileAsync(FFMPEG_BIN, [
         '-y',
         '-i', tmpIn,
+        '-t', String(seconds),
         '-vf', videoFilter,
-        '-c:v', 'libwebp',
+        '-c:v', 'libwebp_anim',
         '-lossless', '0',
         '-compression_level', '4',
         '-q:v', String(quality),
         '-loop', '0',
         '-preset', 'default',
         '-an',
-        '-vsync', '0',
+        '-f', 'webp',
         tmpOut
       ])
+
       return fs.statSync(tmpOut).size
     }
 
-    // ─── PASS 1: CRISP FIDELITY (q:v 52, 15 FPS) ─────────────────────────────
-    let currentSize = await runEncode(52)
-
-    // ─── PASS 2: ADAPTIVE REDUCTION IF EXCEEDING 950 KB ──────────────────────
-    if (currentSize > MAX_ALLOWED_BYTES) {
-      currentSize = await runEncode(42)
-    }
-
-    // ─── PASS 3: SAFE LOWER BOUND (NEVER BELOW 35) ───────────────────────────
-    if (currentSize > MAX_ALLOWED_BYTES) {
-      currentSize = await runEncode(35)
+    let currentSize = 0
+    for (const pass of passes) {
+      currentSize = await runEncode(pass)
+      if (currentSize <= TARGET_MAX_BYTES) break
     }
 
     return fs.readFileSync(tmpOut)
   } catch (err) {
-    throw new Error(`Crisp animated sticker conversion failed: ${err.message}`)
+    throw new Error(`Animated sticker conversion failed: ${err.message}`)
   } finally {
     fs.rmSync(tmpIn, { force: true })
     fs.rmSync(tmpOut, { force: true })
   }
 }
 
-export async function addExif(webpBuffer, packname, author) {
-  const img = new webp.Image()
-  await img.load(webpBuffer)
-
+function buildExifPayload(packname, author) {
   const json = {
     'sticker-pack-id': crypto.randomBytes(16).toString('hex'),
     'sticker-pack-name': packname,
@@ -102,7 +106,70 @@ export async function addExif(webpBuffer, packname, author) {
   const jsonBuff = Buffer.from(JSON.stringify(json), 'utf-8')
   const exif = Buffer.concat([exifAttr, jsonBuff])
   exif.writeUIntLE(jsonBuff.length, 14, 4)
+  return exif
+}
 
+/**
+ * Injects a WhatsApp EXIF chunk directly into a VP8X WebP buffer without touching
+ * VP8X alpha/animation flags or ANMF frame chunks (avoids node-webpmux stripping VP8X 0x10 alpha bit).
+ */
+function injectExifIntoVp8x(webpBuffer, exifPayload) {
+  if (
+    !Buffer.isBuffer(webpBuffer) ||
+    webpBuffer.length < 30 ||
+    webpBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    webpBuffer.toString('ascii', 8, 12) !== 'WEBP' ||
+    webpBuffer.toString('ascii', 12, 16) !== 'VP8X'
+  ) {
+    return null
+  }
+
+  const parts = [Buffer.from(webpBuffer.subarray(0, 12))]
+  let offset = 12
+
+  while (offset + 8 <= webpBuffer.length) {
+    const fourCC = webpBuffer.toString('ascii', offset, offset + 4)
+    const chunkSize = webpBuffer.readUInt32LE(offset + 4)
+    const paddedSize = 8 + chunkSize + (chunkSize % 2)
+
+    if (offset + paddedSize > webpBuffer.length) break
+
+    if (fourCC !== 'EXIF') {
+      const chunkSlice = Buffer.from(webpBuffer.subarray(offset, offset + paddedSize))
+      if (fourCC === 'VP8X') {
+        chunkSlice[8] |= 0x08 // Set EXIF flag while preserving 0x10 Alpha & 0x02 Animation
+      }
+      parts.push(chunkSlice)
+    }
+
+    offset += paddedSize
+  }
+
+  const exifHeader = Buffer.alloc(8)
+  exifHeader.write('EXIF', 0, 4, 'ascii')
+  exifHeader.writeUInt32LE(exifPayload.length, 4)
+  parts.push(exifHeader, exifPayload)
+  if (exifPayload.length % 2 === 1) {
+    parts.push(Buffer.from([0x00]))
+  }
+
+  const result = Buffer.concat(parts)
+  result.writeUInt32LE(result.length - 8, 4)
+  return result
+}
+
+export async function addExif(webpBuffer, packname, author) {
+  const exif = buildExifPayload(packname, author)
+
+  // Fast, lossless path for VP8X WebP (all animated WebPs and extended static WebPs)
+  const vp8xInjected = injectExifIntoVp8x(webpBuffer, exif)
+  if (vp8xInjected) {
+    return vp8xInjected
+  }
+
+  // Fallback to node-webpmux for simple VP8/VP8L static WebPs
+  const img = new webp.Image()
+  await img.load(webpBuffer)
   img.exif = exif
   return await img.save(null)
 }
@@ -119,7 +186,7 @@ export async function createSticker(mediaBuffer, customOptions = {}) {
 
   let rawWebp = null
   if (isVideo) {
-    rawWebp = await videoToWebp(mediaBuffer)
+    rawWebp = await videoToWebp(mediaBuffer, customOptions)
   } else {
     rawWebp = await imageToWebp(mediaBuffer)
   }
