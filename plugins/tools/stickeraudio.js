@@ -12,8 +12,6 @@ import { createSticker } from '../../utils/sticker.js'
 
 const SESSION_TTL_MS = 5 * 60 * 1000
 const MAX_PENDING_SESSIONS = 200
-const MAX_VIDEO_SECONDS = 10
-const MAX_AUDIO_SECONDS = 30
 const URL_REGEX = /^https?:\/\/\S+$/i
 
 // Short-lived in-memory pairing store for two-step visual + audio composition.
@@ -264,15 +262,15 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       `- Send an image or video with caption ${usedPrefix}${command} while replying to an audio\n` +
       `- Two-step pairing: reply to a sticker or image with ${usedPrefix}${command}, then reply to an audio with ${usedPrefix}${command}\n\n` +
       `*Specifications:*\n` +
-      `- Max video duration: 9 seconds\n` +
-      `- Max audio duration: 30 seconds\n` +
+      `- Supported visuals: sticker, image, video, or video note\n` +
+      `- Supported audio: voice note, audio file, or direct audio URL\n` +
       `- Cancel a draft anytime with ${usedPrefix}${command} cancel\n\n` +
       `Example:\n` +
-      `Reply to a short video with ${usedPrefix}${command}`
+      `Reply to a video with ${usedPrefix}${command}`
     )
   }
 
-  // 2. VALIDATE — check argument URL and media duration limits.
+  // 2. VALIDATE — check argument URL format when provided.
   if (trimmedText && !audioUrl) {
     return await m.reply(
       `*Invalid Audio URL*\n\n` +
@@ -280,28 +278,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       `Example:\n` +
       `Reply to a sticker with ${usedPrefix}${command} https://example.com/sound.mp3`
     )
-  }
-
-  if (visualSource && (visualSource.kind === 'video' || visualSource.kind === 'ptv')) {
-    const videoSeconds = visualSource.node?.seconds || 0
-    if (videoSeconds > MAX_VIDEO_SECONDS) {
-      return await m.reply(
-        `*Limit Exceeded*\n\n` +
-        `The video length exceeds the allowable limit of 9 seconds.\n` +
-        `Your video is ${videoSeconds} seconds long.`
-      )
-    }
-  }
-
-  if (quotedAudio) {
-    const audioSeconds = quotedAudio.node?.seconds || 0
-    if (audioSeconds > MAX_AUDIO_SECONDS) {
-      return await m.reply(
-        `*Limit Exceeded*\n\n` +
-        `The audio length exceeds the allowable limit of ${MAX_AUDIO_SECONDS} seconds.\n` +
-        `Your audio is ${audioSeconds} seconds long.`
-      )
-    }
   }
 
   // Determine whether we have both visual and audio ready, or need to stash one half for two-step pairing.
