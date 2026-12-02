@@ -17,7 +17,7 @@ let cachedVideoBuffer = null
 let preUploadedVideo = null
 
 const box = (title, rows) => {
-  let text = `╭──⇒ ${title}\n│\n`
+  let text = `╭──⇒ *${title}*\n│\n`
   for (const row of rows) {
     text += `│ ⇒ ${row}\n`
   }
@@ -54,50 +54,49 @@ const handler = async (m, { conn }) => {
   const ramUsagePct = ((usedMemBytes / totalMemBytes) * 100).toFixed(1)
 
   const loadAvg = os.loadavg()
-  const loadStr = loadAvg[0] > 0 ? loadAvg.map((n) => n.toFixed(2)).join(', ') : 'N/A (Windows Kernel)'
+  const loadStr = loadAvg[0] > 0 ? loadAvg.map((n) => n.toFixed(2)).join(', ') : 'Tidak tersedia (Windows)'
 
-  const botBox = box(`${config.botName} System Profile`, [
-    `Bot Name     : ${config.botName}`,
-    `Bot Version  : v${config.botVersion}`,
-    `Bot Owner    : ${config.ownerName || 'habNoir'}`,
-    `Bot Uptime   : ${sys.uptime}`,
-    `Host Uptime  : ${sys.osUptime}`,
-    `Ping Latency : ${latency} ms`,
-    `Active Prefix: ${config.prefix?.single || '!'}`,
-    `Day & Time   : ${time.dayName}, ${time.timeString}`,
-    `Date         : ${time.dateString}`
+  const botBox = box(`Profil Sistem ${config.botName}`, [
+    `Nama Bot : \`${config.botName}\``,
+    `Versi : \`v${config.botVersion}\``,
+    `Pemilik : \`${config.ownerName || 'habNoir'}\``,
+    `Aktif Bot : \`${sys.uptime}\``,
+    `Aktif Host : \`${sys.osUptime}\``,
+    `Latensi : \`${latency} ms\``,
+    `Prefix : \`${config.prefix?.single || '!'}\``,
+    `Waktu : \`${time.dayName}, ${time.timeString}\``,
+    `Tanggal : \`${time.dateString}\``
   ])
 
-  const dbBox = box('Database & Storage Metrics', [
-    `Registered   : ${totalUsers} Users`,
-    `Blacklists   : ${totalBlacklists} Targets`,
-    `Active Groups: ${totalGroups} Groups`,
-    `Saved Contact: ${totalContacts} Contacts`,
-    `Session DB   : ${sessionDbSize}`,
-    `CRM Store DB : ${crmDbSize}`
+  const dbBox = box('Basis Data & Penyimpanan', [
+    `Pengguna Terdaftar : \`${totalUsers}\``,
+    `Daftar Hitam : \`${totalBlacklists}\``,
+    `Grup Aktif : \`${totalGroups}\``,
+    `Kontak Tersimpan : \`${totalContacts}\``,
+    `Database Sesi : \`${sessionDbSize}\``,
+    `Database CRM : \`${crmDbSize}\``
   ])
 
-  const memBox = box('Process & Memory Footprint', [
-    `Node.js      : ${sys.nodeVersion}`,
-    `Process RSS  : ${sys.rss}`,
-    `Heap Used    : ${sys.heapUsed}`,
-    `Heap Total   : ${formatSize(procMem.heapTotal)}`,
-    `External Mem : ${formatSize(procMem.external)}`,
-    `ArrayBuffers : ${formatSize(procMem.arrayBuffers || 0)}`
+  const memBox = box('Proses & Memori', [
+    `Node.js : \`${sys.nodeVersion}\``,
+    `RSS Proses : \`${sys.rss}\``,
+    `Heap Terpakai : \`${sys.heapUsed}\``,
+    `Total Heap : \`${formatSize(procMem.heapTotal)}\``,
+    `Memori Eksternal : \`${formatSize(procMem.external)}\``,
+    `ArrayBuffers : \`${formatSize(procMem.arrayBuffers || 0)}\``
   ])
 
-  const systemBox = box('Server Infrastructure Specs', [
-    `Engine       : ${sys.baileysName} (v${sys.baileyVersion})`,
-    `OS Platform  : ${sys.type} ${sys.release} (${sys.arch})`,
-    `CPU Model    : ${sys.cpuModel}`,
-    `CPU Topology : ${sys.cpuCores} Cores`,
-    `System Load  : ${loadStr}`,
-    `RAM Usage    : ${sys.usedRam} / ${sys.totalRam} (${ramUsagePct}%)`,
-    `Free Memory  : ${sys.freeRam}`
+  const systemBox = box('Spesifikasi Server', [
+    `Engine : \`${sys.baileysName}\` (\`v${sys.baileyVersion}\`)`,
+    `Sistem Operasi : \`${sys.type} ${sys.release} (${sys.arch})\``,
+    `Model CPU : ${sys.cpuModel}`,
+    `Jumlah Core : \`${sys.cpuCores} Core\``,
+    `Beban Sistem : \`${loadStr}\``,
+    `Penggunaan RAM : \`${sys.usedRam} / ${sys.totalRam} (${ramUsagePct}%)\``,
+    `RAM Tersedia : \`${sys.freeRam}\``
   ])
 
   const caption = `${botBox}\n\n${dbBox}\n\n${memBox}\n\n${systemBox}`
-
   const mediaDir = './media'
 
   if (!cachedVideoBuffer) {
@@ -125,7 +124,7 @@ const handler = async (m, { conn }) => {
       {
         videoMessage: {
           ...preUploadedVideo,
-          caption: caption,
+          caption,
           contextInfo: {
             isForwarded: true,
             forwardingScore: 9999,
@@ -146,7 +145,7 @@ const handler = async (m, { conn }) => {
   return await m.reply(caption)
 }
 
-handler.help = ['stats']
+handler.help = ['stats', 'ping']
 handler.tags = ['general']
 handler.command = ['stats', 'botstats', 'status', 'ping']
 

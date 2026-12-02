@@ -1,30 +1,23 @@
-import crypto from 'node:crypto'
 import { proto } from '@rexxhayanasi/elaina-baileys'
 import crmstore from '../../utils/crmstore.js'
 
 const ignoredTags = new Set(['device-identity', 'quality_control', 'enc', 'hsm', 'verified_name', 'multicast', 'reporting', 'unavailable', 'rcat'])
 const ignoredAttributes = new Set(['id', 'from', 'to', 'participant', 'recipient', 'type', 'sts', 'verified_level', 'notify', 'addressing_mode', 'verified_name', 'participant_pn', 't', 'count'])
+const VALID_FLAGS = new Set(['-raw', '-file', '-snip', '-nofilter'])
 
-const SECRET_CONTEXT = {
-  EVENT_EDIT: 'Event Edit',
-  MESSAGE_EDIT: 'Message Edit',
-  POLL_EDIT: 'Poll Edit',
-  POLL_ADD_OPTION: 'Poll Edit'
-}
-
-function loadBestNode(crmstore, messageId, chatId, msg) {
-  if (!crmstore || !messageId) return null
-  let node = crmstore.loadNode(messageId, chatId)
+function loadBestNode(storeRef, messageId, chatId, msg) {
+  if (!storeRef || !messageId) return null
+  let node = storeRef.loadNode(messageId, chatId)
   if (node) return node
 
   const alternativeChats = [chatId, msg?.key?.remoteJid, msg?.key?.participant].filter(Boolean)
   for (const jid of [...new Set(alternativeChats)]) {
     if (jid === chatId) continue
-    node = crmstore.loadNode(messageId, jid)
+    node = storeRef.loadNode(messageId, jid)
     if (node) return node
   }
 
-  const raw = crmstore.loadNode(messageId)
+  const raw = storeRef.loadNode(messageId)
   if (raw) return raw
 
   return null
@@ -44,120 +37,14 @@ function getNodeContent(node) {
   return node.content
 }
 
-function normalizeMessage(rmsg, crmstore, chat) {
+function normalizeMessage(rmsg, chat) {
   const normalized = proto.WebMessageInfo.toObject(proto.WebMessageInfo.fromObject(rmsg), {
     enums: Number,
     longs: Number,
     bytes: String,
     defaults: false
   })
-  return decryptSecretEnvelope(normalized, crmstore, chat)
-}
-
-function decryptSecretEnvelope(msg, crmstore, chat) {
-  const secret = msg?.message?.secretEncryptedMessage
-  if (!secret) return msg
-
-  const type = secretEncTypeName(secret.secretEncType)
-  if (!['MESSAGE_EDIT', 'EVENT_EDIT', 'POLL_EDIT', 'POLL_ADD_OPTION'].includes(type)) return msg
-
-  const targetKey = secret.targetMessageKey
-  if (!targetKey?.id) return msg
-
-  const target = loadTargetSecret(crmstore, chat, targetKey)
-  if (!target) return msg
-
-  const decrypted = decryptSecretMessage(secret, target, type)
-  if (!decrypted) return msg
-
-  return { ...msg, message: decrypted }
-}
-
-function secretEncTypeName(value) {
-  if (typeof value === 'string') return value
-  return proto.Message?.SecretEncryptedMessage?.SecretEncType?.[value] ?? value
-}
-
-function getSecretContext(type) {
-  return SECRET_CONTEXT[type] || null
-}
-
-function loadTargetSecret(crmstore, chat, targetKey) {
-  try {
-    const row = crmstore.loadMessage(targetKey.id, chat)
-    if (!row) return null
-
-    const normalized = proto.WebMessageInfo.toObject(proto.WebMessageInfo.fromObject(row), {
-      enums: Number,
-      longs: Number,
-      bytes: String,
-      defaults: false
-    })
-
-    const secretB64 = findMessageSecret(normalized.message)
-    if (!secretB64) return null
-
-    const key = normalized.key || {}
-    const senderJid = key.participant || targetKey.participant || key.remoteJid || targetKey.remoteJid
-    if (!senderJid) return null
-
-    return { messageSecret: Buffer.from(secretB64, 'base64'), senderJid }
-  } catch {
-    return null
-  }
-}
-
-function findMessageSecret(node, depth = 0, maxDepth = 12) {
-  if (!node || typeof node !== 'object' || depth > maxDepth) return null
-  if (node.messageContextInfo?.messageSecret) return node.messageContextInfo.messageSecret
-
-  for (const value of Object.values(node)) {
-    if (value && typeof value === 'object') {
-      const found = findMessageSecret(value, depth + 1, maxDepth)
-      if (found) return found
-    }
-  }
-  return null
-}
-
-function decryptSecretMessage(secretMsg, target, type) {
-  try {
-    const targetId = secretMsg?.targetMessageKey?.id
-    if (!targetId || !secretMsg?.encPayload || !secretMsg?.encIv || !target?.messageSecret) return null
-
-    const context = getSecretContext(type)
-    if (!context) return null
-
-    const messageSecret = target.messageSecret
-    if (messageSecret.length !== 32) return null
-
-    const senderJid = target.senderJid
-    const info = Buffer.concat([
-      Buffer.from(targetId, 'utf8'),
-      Buffer.from(senderJid, 'utf8'),
-      Buffer.from(senderJid, 'utf8'),
-      Buffer.from(context, 'utf8')
-    ])
-
-    const key = crypto.hkdfSync('sha256', messageSecret, Buffer.alloc(0), info, 32)
-    const encPayload = Buffer.from(secretMsg.encPayload, 'base64')
-    const encIv = Buffer.from(secretMsg.encIv, 'base64')
-
-    if (encIv.length !== 12 || encPayload.length < 16) return null
-
-    const authTag = encPayload.subarray(-16)
-    const ciphertext = encPayload.subarray(0, -16)
-
-    const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(key), encIv)
-    decipher.setAuthTag(authTag)
-
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-    const decoded = proto.Message.decode(plaintext)
-
-    return proto.Message.toObject(decoded, { enums: Number, longs: Number, bytes: String, defaults: false })
-  } catch {
-    return null
-  }
+  return crmstore.decryptSecretEnvelope(normalized, chat)
 }
 
 function filterAdditionalNodes(nodes) {
@@ -176,7 +63,7 @@ function getRelayOptions(node = null) {
 function stringify(obj) {
   return JSON.stringify(
     obj,
-    (key, value) => {
+    (_, value) => {
       if (Buffer.isBuffer(value)) return value.toString('base64')
       if (value?.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data).toString('base64')
       return value
@@ -193,7 +80,7 @@ function indentBlock(str, level = 1) {
 function stringifySnippet(obj) {
   const json = JSON.stringify(
     obj,
-    (key, value) => {
+    (_, value) => {
       if (Buffer.isBuffer(value)) return value.toString('base64')
       if (value?.type === 'Buffer' && Array.isArray(value.data)) return Buffer.from(value.data).toString('base64')
       return value
@@ -242,17 +129,17 @@ function buildProtoInspectScript(msg) {
     const valType = typeof val
     let detail = ''
     if (valType === 'object' && val !== null) {
-      detail = `[Object with ${Object.keys(val).length} fields: ${Object.keys(val).join(', ')}]`
+      detail = `Objek dengan \`${Object.keys(val).length}\` field: \`${Object.keys(val).join('`, `')}\``
     } else {
-      detail = String(val)
+      detail = `\`${String(val)}\``
     }
-    return `- ${k} (${valType}): ${detail}`
+    return `- \`${k}\` (\`${valType}\`) : ${detail}`
   })
-  return `*Protobuf Message Inspection*\n\nFields detected (${keys.length}):\n${info.join('\n')}`
+  return `*Inspeksi Skema Protobuf*\n\nField terdeteksi (\`${keys.length}\`):\n${info.join('\n')}`
 }
 
-function getLastChatRows(crmstore, m, limit) {
-  return crmstore.db
+function getLastChatRows(storeRef, m, limit) {
+  return storeRef.db
     .prepare(
       `SELECT rowid, id, chat, sender, timestamp, data FROM messages WHERE chat = ? ORDER BY timestamp DESC, rowid DESC LIMIT ?`
     )
@@ -274,7 +161,7 @@ function formatTimestamp(timestamp) {
 }
 
 function formatLastChat(rows) {
-  const lines = [`╭─〔 LAST CHAT HISTORY • ${rows.length} MESSAGES 〕`, '│']
+  const lines = [`╭──⇒ *Riwayat Chat Terakhir (${rows.length} Pesan)*`, '│']
 
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i]
@@ -282,35 +169,75 @@ function formatLastChat(rows) {
     const message = decoded ? proto.WebMessageInfo.toObject(decoded, { enums: Number, longs: Number, bytes: String, defaults: false }) : null
 
     const type = Object.keys(message?.message || {})[0] || '-'
-    const sender = row.sender ? row.sender.split('@')[0] : 'Unknown'
+    const sender = row.sender ? row.sender.split('@')[0] : 'Tidak diketahui'
     const textPreview = message?.message?.conversation || message?.message?.extendedTextMessage?.text || type
 
-    lines.push(`│ ${String(i + 1).padStart(2, '0')}  ${formatTimestamp(row.timestamp)}  ${sender}`)
-    lines.push(`│     ${type} • #${row.rowid}`)
-    lines.push(`│     ${String(textPreview).replace(/\n/g, ' ').slice(0, 100)}`)
+    lines.push(`│ ⇒ \`${String(i + 1).padStart(2, '0')}\` \`${formatTimestamp(row.timestamp)}\` \`${sender}\``)
+    lines.push(`│   \`${type}\` | \`#${row.rowid}\``)
+    lines.push(`│   ${String(textPreview).replace(/\n/g, ' ').slice(0, 100)}`)
     if (i !== rows.length - 1) lines.push('│')
   }
 
   lines.push('│')
-  lines.push(`╰─ Chat: ${rows[0]?.chat || '-'}`)
+  lines.push(`╰────────────⇒ \`${rows[0]?.chat || '-'}\``)
   return lines.join('\n')
 }
 
 const handler = async (m, { conn, text, command, usedPrefix }) => {
   const args = String(text || '').trim().split(/\s+/).filter(Boolean)
 
+  // Subperintah lastchat: tampilkan riwayat pesan dengan #rowid.
   if (command === 'lastchat') {
+    if (args[0] && !/^\d+$/.test(args[0])) {
+      return await m.reply(
+        `*Jumlah Pesan Tidak Valid*\n\n` +
+        `Masukkan angka bulat antara \`1\` hingga \`100\`.\n\n` +
+        `*Contoh:*\n` +
+        `\`${usedPrefix}${command} 15\``
+      )
+    }
+
     const parsed = Number(args[0] || 10)
     const limit = Math.min(Math.max(Number.isFinite(parsed) ? parsed : 10, 1), 100)
     const rows = getLastChatRows(crmstore, m, limit)
 
     if (!rows.length) {
-      return await m.reply('*Last Chat History*\n\nNo stored messages found in SQLite database.')
+      return await m.reply(
+        `*Riwayat Chat Kosong*\n\n` +
+        `Belum ada pesan yang tersimpan pada database CRM untuk chat ini.`
+      )
     }
     return await m.reply(formatLastChat(rows))
   }
 
-  const rowMatch = args[0]?.match(/^#(\d+)$/)
+  // Validasi flag opsional bila ada token berawalan "-".
+  const unknownFlags = args.filter((tok) => tok.startsWith('-') && !VALID_FLAGS.has(tok.toLowerCase()))
+  if (unknownFlags.length > 0) {
+    return await m.reply(
+      `*Flag Tidak Valid*\n\n` +
+      `Flag \`${unknownFlags.join('`, `')}\` tidak dikenali.\n\n` +
+      `*Flag Tersedia:*\n` +
+      `- \`-raw\` : Ekspor JSON mentah lengkap\n` +
+      `- \`-file\` : Kirim output sebagai berkas dokumen\n` +
+      `- \`-snip\` : Kembalikan output sebagai potongan kode\n` +
+      `- \`-nofilter\` : Pertahankan seluruh node stanza tanpa filter`
+    )
+  }
+
+  const nonFlagArgs = args.filter((tok) => !tok.startsWith('-'))
+  const rowMatch = nonFlagArgs[0]?.match(/^#(\d+)$/)
+
+  if (nonFlagArgs[0] && !rowMatch) {
+    return await m.reply(
+      `*Argumen Target Tidak Valid*\n\n` +
+      `Argumen \`${nonFlagArgs[0]}\` tidak valid.\n` +
+      `Gunakan nomor baris dengan awalan \`#\` (mis. \`#12\`) atau balas pesan secara langsung.\n\n` +
+      `*Contoh:*\n` +
+      `- \`${usedPrefix}${command} #12\`\n` +
+      `- Balas pesan dengan \`${usedPrefix}${command}\``
+    )
+  }
+
   const rowid = rowMatch ? Number(rowMatch[1]) : null
 
   let chatId
@@ -321,7 +248,10 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
   if (rowid !== null) {
     const row = crmstore.db.prepare(`SELECT rowid, id, chat, sender, timestamp, data FROM messages WHERE rowid = ? LIMIT 1`).get(rowid)
     if (!row) {
-      return await m.reply(`*Message Not Found*\n\nNo message found with rowid #${rowid}.`)
+      return await m.reply(
+        `*Pesan Tidak Ditemukan*\n\n` +
+        `Tidak ada pesan yang tersimpan dengan rowid \`#${rowid}\`.`
+      )
     }
     rmsg = proto.WebMessageInfo.toObject(proto.WebMessageInfo.decode(row.data), { enums: Number, longs: Number, bytes: String, defaults: false })
     chatId = row.chat
@@ -330,25 +260,22 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
   } else {
     if (!m.quoted) {
       return await m.reply(
-        `*CRM Debug Suite (by Nixel / habNoir)*\n\n` +
-        `Reply to any message or specify a rowid (#rowid) to inspect and debug WhatsApp payloads.\n\n` +
-        `*Commands:*\n` +
-        `- ${usedPrefix}crm       : Generate low-level conn.relayMessage code\n` +
-        `- ${usedPrefix}fn        : Generate high-level conn.sendMessage function call\n` +
-        `- ${usedPrefix}crm2      : Send raw payload & code via copyable snippets\n` +
-        `- ${usedPrefix}insp      : Inspect raw JSON payload structure\n` +
-        `- ${usedPrefix}proto     : Inspect Protobuf fields and enum schemas\n` +
-        `- ${usedPrefix}adn       : Extract AdditionalNodes (XML stanza attributes)\n` +
-        `- ${usedPrefix}relay     : Re-transmit/relay message directly\n` +
-        `- ${usedPrefix}lastchat  : View recent chat history with #rowid\n\n` +
-        `*Optional Flags:*\n` +
-        `- -raw     : Export full raw JSON\n` +
-        `- -file    : Send output as document file\n` +
-        `- -snip    : Return output as formatted code snippet\n` +
-        `- -nofilter: Keep unfiltered stanza nodes\n\n` +
-        `Example:\n` +
-        `Reply to a message with ${usedPrefix}crm\n` +
-        `Or use: ${usedPrefix}crm #12`
+        `*CRM Debug Suite*\n\n` +
+        `Inspeksi payload Protobuf, node stanza XML, dan buat kode relay dari pesan WhatsApp.\n\n` +
+        `*Perintah Tersedia:*\n` +
+        `- \`${usedPrefix}crm\` : Buat kode \`conn.relayMessage\`\n` +
+        `- \`${usedPrefix}fn\` : Buat kode \`conn.sendMessage\`\n` +
+        `- \`${usedPrefix}crm2\` : Kirim berkas script + cuplikan kode\n` +
+        `- \`${usedPrefix}insp\` : Inspeksi struktur JSON payload lengkap\n` +
+        `- \`${usedPrefix}proto\` : Inspeksi daftar field Protobuf\n` +
+        `- \`${usedPrefix}adn\` : Ekstrak \`additionalNodes\` stanza XML\n` +
+        `- \`${usedPrefix}relay\` : Kirim ulang payload pesan secara langsung\n` +
+        `- \`${usedPrefix}lastchat [jumlah]\` : Lihat riwayat chat beserta \`#rowid\`\n\n` +
+        `*Flag Opsional:*\n` +
+        `- \`-raw\`, \`-file\`, \`-snip\`, \`-nofilter\`\n\n` +
+        `*Contoh:*\n` +
+        `- Balas pesan dengan \`${usedPrefix}${command}\`\n` +
+        `- \`${usedPrefix}${command} #12\``
       )
     }
 
@@ -358,13 +285,12 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     msgSource = 'quotedObj'
   }
 
-  let msg
-  if (rmsg) {
-    msg = normalizeMessage(rmsg, crmstore, chatId)
-  }
-
+  const msg = rmsg ? normalizeMessage(rmsg, chatId) : null
   if (!msg?.message) {
-    return await m.reply(`*Invalid Message Payload*\n\nThe selected message does not contain valid Protobuf structure.`)
+    return await m.reply(
+      `*Payload Pesan Tidak Valid*\n\n` +
+      `Pesan target tidak memiliki struktur Protobuf yang dapat dibaca.`
+    )
   }
 
   const messageId = msg.key?.id || targetId
@@ -374,10 +300,16 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
   const type = Object.keys(msg.message).find((v) => !['messageContextInfo', 'senderKeyDistributionMessage'].includes(v)) || 'unknown'
   const additionalNodes = filterAdditionalNodes(nodeContent)
   const relayOptions = getRelayOptions(rawNode)
+  const wantFile = args.some((tok) => tok.toLowerCase() === '-file')
+  const noFilter = args.some((tok) => tok.toLowerCase() === '-nofilter')
 
   if (command === 'relay') {
     const newParentId = await conn.relayMessage(m.chat, structuredClone(msg.message), relayOptions)
-    return await m.reply(`*Message Relayed*\n\nNew Relay Message ID: ${newParentId}`)
+    return await m.reply(
+      `*Pesan Berhasil Di-Relay*\n\n` +
+      `- ID Pesan Baru : \`${newParentId}\`\n` +
+      `- Tipe : \`${type}\``
+    )
   }
 
   const snippetMessage = stringifySnippet(msg.message)
@@ -386,53 +318,56 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
   const protoReport = buildProtoInspectScript(msg)
 
   const metadata =
-    `• Type      : ${type}\n` +
-    `• Source    : ${msgSource || '-'}\n` +
-    `• Chat      : ${chatId}\n` +
-    `• ID        : ${messageId}\n` +
-    `• Sender    : ${(msg.key?.participant || msg.key?.remoteJid || '-').split('@')[0]}\n` +
-    `• Node Tag  : ${rawNode?.tag || '-'}\n` +
-    `• Attrs     : ${Object.keys(nodeAttrs).length}`
+    `- Tipe : \`${type}\`\n` +
+    `- Sumber : \`${msgSource || '-'}\`\n` +
+    `- Chat : \`${chatId}\`\n` +
+    `- ID : \`${messageId}\`\n` +
+    `- Pengirim : \`${(msg.key?.participant || msg.key?.remoteJid || '-').split('@')[0]}\`\n` +
+    `- Tag Node : \`${rawNode?.tag || '-'}\`\n` +
+    `- Atribut : \`${Object.keys(nodeAttrs).length}\``
 
   if (command === 'fn') {
-    if (text.includes('-file')) {
+    if (wantFile) {
       return await conn.sendMessage(
         m.chat,
-        { document: Buffer.from(fnCode), fileName: `${type}_sendMessage.js`, mimetype: 'application/javascript', caption: metadata },
+        { document: Buffer.from(fnCode), fileName: `${type}_sendMessage.js`, mimetype: 'application/javascript', caption: `*Cuplikan SendMessage*\n\n${metadata}` },
         { quoted: m }
       )
     }
-    return await m.reply(`*SendMessage Function Snippet*\n\n${metadata}\n\n\`\`\`js\n${fnCode}\n\`\`\``)
+    return await m.reply(`*Cuplikan SendMessage*\n\n${metadata}\n\n\`\`\`js\n${fnCode}\n\`\`\``)
   }
 
   if (command === 'proto') {
-    return await m.reply(`${metadata}\n\n${protoReport}`)
+    return await m.reply(`${protoReport}\n\n*Metadata:*\n${metadata}`)
   }
 
   if (command === 'insp') {
     const rawPayload = { message: msg, node: rawNode, additionalAttributes: nodeAttrs, additionalNodes }
     const jsonStr = stringify(rawPayload)
 
-    if (text.includes('-file')) {
+    if (wantFile) {
       return await conn.sendMessage(
         m.chat,
-        { document: Buffer.from(jsonStr), fileName: `${type}.json`, mimetype: 'application/json', caption: metadata },
+        { document: Buffer.from(jsonStr), fileName: `${type}.json`, mimetype: 'application/json', caption: `*Inspeksi Payload Pesan*\n\n${metadata}` },
         { quoted: m }
       )
     }
-    return await m.reply(`*Message Payload Inspection*\n\n${metadata}\n\n\`\`\`json\n${jsonStr.slice(0, 3500)}\n\`\`\``)
+    return await m.reply(`*Inspeksi Payload Pesan*\n\n${metadata}\n\n\`\`\`json\n${jsonStr.slice(0, 3500)}\n\`\`\``)
   }
 
   if (command === 'adn') {
-    const adn = text.includes('-nofilter') ? additionalNodes : filterAdditionalNodes(additionalNodes)
+    const adn = noFilter ? nodeContent : additionalNodes
     if (!adn.length) {
-      return await m.reply(`*No Additional Nodes*\n\nNo XML stanza nodes captured for message #${messageId}.`)
+      return await m.reply(
+        `*Tidak Ada Additional Nodes*\n\n` +
+        `Tidak ada node stanza XML yang terekam untuk pesan \`${messageId}\`.`
+      )
     }
     const adnStr = stringifySnippet(adn)
-    if (text.includes('-file')) {
+    if (wantFile) {
       return await conn.sendMessage(
         m.chat,
-        { document: Buffer.from(adnStr), fileName: 'additionalNodes.json', mimetype: 'application/json', caption: metadata },
+        { document: Buffer.from(adnStr), fileName: 'additionalNodes.json', mimetype: 'application/json', caption: `*Stanza AdditionalNodes*\n\n${metadata}` },
         { quoted: m }
       )
     }
@@ -440,12 +375,11 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
   }
 
   if (command === 'crm2') {
-    const rawStr = stringify(msg)
     const caption =
-      `*CRM Message Inspection*\n\n` +
+      `*Inspeksi Pesan CRM*\n\n` +
       `${metadata}\n\n` +
-      `*Relay Snippet:*\n\`\`\`js\n${relayCode}\n\`\`\`\n\n` +
-      `*SendMessage Snippet:*\n\`\`\`js\n${fnCode}\n\`\`\``
+      `*Cuplikan Relay:*\n\`\`\`js\n${relayCode}\n\`\`\`\n\n` +
+      `*Cuplikan SendMessage:*\n\`\`\`js\n${fnCode}\n\`\`\``
 
     return await conn.sendMessage(
       m.chat,
@@ -459,16 +393,15 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     )
   }
 
-  // Default command: !crm
-  if (text.includes('-file')) {
+  if (wantFile) {
     return await conn.sendMessage(
       m.chat,
-      { document: Buffer.from(relayCode), fileName: `${type}.js`, mimetype: 'application/javascript', caption: metadata },
+      { document: Buffer.from(relayCode), fileName: `${type}.js`, mimetype: 'application/javascript', caption: `*Output Script Relay*\n\n${metadata}` },
       { quoted: m }
     )
   }
 
-  return await m.reply(`*Relay Script Output*\n\n${metadata}\n\n\`\`\`js\n${relayCode}\n\`\`\``)
+  return await m.reply(`*Output Script Relay*\n\n${metadata}\n\n\`\`\`js\n${relayCode}\n\`\`\``)
 }
 
 handler.help = ['crm', 'crm2', 'insp', 'adn', 'relay', 'lastchat', 'fn', 'proto']

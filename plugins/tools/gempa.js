@@ -1,81 +1,99 @@
 import store from '../../utils/store.js'
 import { fetchBuffer } from '../../utils/myfunction.js'
 
-const handler = async (m, { conn, args, command, usedPrefix }) => {
-  const subCmd = (args[0] || '').toLowerCase()
+const ON_ARGS = ['on', 'aktif', 'enable']
+const OFF_ARGS = ['off', 'nonaktif', 'disable']
 
-  // ─── SUBSCRIBER NOTIFICATION CONTROLLER ────────────────────────────────────
-  if (['on', 'enable'].includes(subCmd)) {
+const handler = async (m, { conn, args, command, usedPrefix }) => {
+  const subCmd = (args[0] || '').trim().toLowerCase()
+
+  // 1. VALIDATE — tolak subperintah yang tidak dikenali secara jelas.
+  if (subCmd && !ON_ARGS.includes(subCmd) && !OFF_ARGS.includes(subCmd) && subCmd !== 'status') {
+    return await m.reply(
+      `*Subperintah Tidak Valid*\n\n` +
+      `Opsi \`${subCmd}\` tidak dikenali untuk perintah \`${usedPrefix}${command}\`.\n\n` +
+      `*Perintah Tersedia:*\n` +
+      `- \`${usedPrefix}${command}\` : Tampilkan info gempa terkini BMKG\n` +
+      `- \`${usedPrefix}${command} on\` : Aktifkan notifikasi otomatis\n` +
+      `- \`${usedPrefix}${command} off\` : Nonaktifkan notifikasi otomatis\n` +
+      `- \`${usedPrefix}${command} status\` : Cek status notifikasi chat ini`
+    )
+  }
+
+  // Kontrol notifikasi gempa otomatis untuk chat ini.
+  if (ON_ARGS.includes(subCmd)) {
     if (m.isGroup && !m.isAdmin && !m.isOwner) {
       return await m.reply(
-        `*Permission Required*\n\n` +
-        `You must be an administrator in this group to configure earthquake notifications.`
+        `*Izin Diperlukan*\n\n` +
+        `Hanya admin grup yang dapat mengatur notifikasi gempa otomatis.`
       )
     }
 
     store.setGempaNotify(m.chat, true)
     return await m.reply(
-      `*Earthquake Alerts Activated*\n\n` +
-      `Real-time BMKG earthquake notifications are now active for this chat.\n` +
-      `You will receive immediate warnings whenever new seismic activity is detected.`
+      `*Notifikasi Gempa Diaktifkan*\n\n` +
+      `Peringatan gempa BMKG secara real-time kini aktif untuk chat ini.\n` +
+      `- ID Chat : \`${m.chat}\`\n` +
+      `- Status : \`Aktif\``
     )
   }
 
-  if (['off', 'disable'].includes(subCmd)) {
+  if (OFF_ARGS.includes(subCmd)) {
     if (m.isGroup && !m.isAdmin && !m.isOwner) {
       return await m.reply(
-        `*Permission Required*\n\n` +
-        `You must be an administrator in this group to configure earthquake notifications.`
+        `*Izin Diperlukan*\n\n` +
+        `Hanya admin grup yang dapat mengatur notifikasi gempa otomatis.`
       )
     }
 
     store.setGempaNotify(m.chat, false)
     return await m.reply(
-      `*Earthquake Alerts Deactivated*\n\n` +
-      `Real-time BMKG earthquake notifications have been disabled for this chat.`
+      `*Notifikasi Gempa Dinonaktifkan*\n\n` +
+      `Peringatan gempa BMKG untuk chat ini telah dimatikan.\n` +
+      `- ID Chat : \`${m.chat}\`\n` +
+      `- Status : \`Nonaktif\``
     )
   }
 
   if (subCmd === 'status') {
     const isEnabled = store.getGempaNotify(m.chat)
     return await m.reply(
-      `*Earthquake Notification Status*\n\n` +
-      `- Chat ID : ${m.chat}\n` +
-      `- Alerts  : ${isEnabled ? 'Active (Subscribed)' : 'Inactive (Unsubscribed)'}\n\n` +
-      `To toggle notifications, use:\n` +
-      `${usedPrefix}${command} on\n` +
-      `${usedPrefix}${command} off`
+      `*Status Notifikasi Gempa*\n\n` +
+      `- ID Chat : \`${m.chat}\`\n` +
+      `- Status : \`${isEnabled ? 'Aktif' : 'Nonaktif'}\`\n\n` +
+      `*Pengaturan:*\n` +
+      `- Aktifkan : \`${usedPrefix}${command} on\`\n` +
+      `- Matikan : \`${usedPrefix}${command} off\``
     )
   }
 
-  // 1. WORK — fetch official BMKG autogempa JSON payload (no local try/catch)
+  // 2. WORK — ambil data gempa terkini & peta guncangan resmi BMKG.
   const jsonBuffer = await fetchBuffer('https://data.bmkg.go.id/DataMKG/TEWS/autogempa.json')
   const data = JSON.parse(jsonBuffer.toString('utf-8'))
   const gempa = data?.Infogempa?.gempa
 
   if (!gempa) {
-    throw new Error('Failed to parse BMKG earthquake data payload.')
+    throw new Error('Gagal membaca data gempa dari server BMKG.')
   }
 
-  // Fetch Shakemap infographic map image
   const shakemapUrl = `https://data.bmkg.go.id/DataMKG/TEWS/${gempa.Shakemap}`
   const imageBuffer = await fetchBuffer(shakemapUrl)
 
-  // 3. DELIVER — send formatted infographic image with detailed caption
+  // 3. DELIVER — kirim peta shakemap HD beserta ringkasan gempa.
   const caption =
-    `*BMKG Latest Earthquake Report*\n\n` +
-    `- Date & Time: ${gempa.Tanggal} at ${gempa.Jam}\n` +
-    `- Magnitude: ${gempa.Magnitude} SR\n` +
-    `- Depth: ${gempa.Kedalaman}\n` +
-    `- Coordinates: ${gempa.Coordinates} (${gempa.Lintang}, ${gempa.Bujur})\n` +
-    `- Epicenter Location: ${gempa.Wilayah}\n` +
-    `- Tsunami Potential: ${gempa.Potensi}\n` +
-    `- Felt Areas: ${gempa.Dirasakan || 'Not specified'}\n\n` +
-    `Source: BMKG Indonesia (Meteorology, Climatology, and Geophysical Agency)`
+    `*Info Gempa Terkini BMKG*\n\n` +
+    `- Waktu : \`${gempa.Tanggal}, ${gempa.Jam}\`\n` +
+    `- Magnitudo : \`${gempa.Magnitude} SR\`\n` +
+    `- Kedalaman : \`${gempa.Kedalaman}\`\n` +
+    `- Koordinat : \`${gempa.Coordinates}\` (${gempa.Lintang}, ${gempa.Bujur})\n` +
+    `- Lokasi : ${gempa.Wilayah}\n` +
+    `- Potensi : ${gempa.Potensi}\n` +
+    `- Dirasakan : ${gempa.Dirasakan || 'Tidak tercatat'}\n\n` +
+    `*Sumber:* BMKG Indonesia`
 
   return await conn.sendMessage(
     m.chat,
-    { image: imageBuffer, caption },
+    { image: imageBuffer, hd: true, caption },
     { quoted: m }
   )
 }

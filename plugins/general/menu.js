@@ -11,7 +11,7 @@ import {
   getAudioDuration
 } from '../../utils/myfunction.js'
 
-// ─── RAM CACHE: BUFFER & PRE-UPLOADED CDN TOKEN ───────────────────────────────
+// Cache media di RAM & token CDN pre-upload agar pengiriman menu instan.
 let cachedVideoBuffer = null
 let cachedAudioBuffer = null
 let cachedAudioDuration = 0
@@ -19,7 +19,7 @@ let preUploadedVideo = null
 let preUploadedAudio = null
 
 const box = (title, rows) => {
-  let text = `╭──⇒ ${title}\n│\n`
+  let text = `╭──⇒ *${title}*\n│\n`
   for (const row of rows) {
     text += `│ ⇒ ${row}\n`
   }
@@ -27,7 +27,7 @@ const box = (title, rows) => {
   return text
 }
 
-const handler = async (m, { conn, args, usedPrefix, plugins }) => {
+const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
   const config = getConfig()
   const sys = getSystemInfo()
   const time = getTimeInfo()
@@ -40,6 +40,7 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
       .readdirSync(pluginsRoot, { withFileTypes: true })
       .filter((dirent) => dirent.isDirectory())
       .map((dirent) => dirent.name.toLowerCase())
+      .sort()
   }
 
   const categoryMap = new Map()
@@ -62,51 +63,63 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
     }
   }
 
-  const requestedCategory = args[0]?.toLowerCase()
+  const requestedCategory = (args[0] || '').trim().toLowerCase()
 
-  // ─── PER-CATEGORY VIEW (.menu <category>) ─────────────────────────────────
-  if (requestedCategory && categoryMap.has(requestedCategory)) {
-    const cmds = [...new Set(categoryMap.get(requestedCategory))]
+  // 1. VALIDATE — tolak kategori menu yang tidak terdaftar secara jelas.
+  if (requestedCategory && !categoryMap.has(requestedCategory)) {
+    const validList = categories.map((cat) => `- \`${cat}\``).join('\n')
+    return await m.reply(
+      `*Kategori Tidak Ditemukan*\n\n` +
+      `Kategori \`${requestedCategory}\` tidak tersedia di menu.\n\n` +
+      `*Kategori Tersedia:*\n` +
+      `${validList}\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} ${categories[0] || 'tools'}\``
+    )
+  }
+
+  // 2. DELIVER (Tampilan per kategori) — daftar perintah dalam kategori terpilih.
+  if (requestedCategory) {
+    const cmds = [...new Set(categoryMap.get(requestedCategory))].sort()
     const catTitle = requestedCategory.charAt(0).toUpperCase() + requestedCategory.slice(1)
 
     const rows = cmds.length === 0
-      ? ['(no commands yet)']
-      : cmds.map((cmd) => `${usedPrefix}${cmd}`)
+      ? ['Belum ada perintah pada kategori ini.']
+      : cmds.map((cmd) => `\`${usedPrefix}${cmd}\``)
 
-    return await m.reply(box(`${catTitle} Menu`, rows))
+    return await m.reply(box(`Menu ${catTitle}`, rows))
   }
 
-  // ─── MAIN VIEW (.menu) ──────────────────────────────────────────────────────
+  // 3. DELIVER (Menu utama) — profil bot, info sistem, dan daftar kategori.
   const prefixMode = config.prefix?.multi
-    ? `Multi [ ${config.prefix.list.join(' , ')} ]`
-    : `Single [ ${config.prefix.single} ]`
+    ? `Multi (\`${config.prefix.list.join('`, `')}\`)`
+    : `Tunggal (\`${config.prefix?.single || '!'}\`)`
 
   const botBox = box(config.botName, [
-    `Bot Name  : ${config.botName}`,
-    `Version   : ${config.botVersion}`,
-    `Prefix    : ${prefixMode}`,
-    `Runtime   : ${sys.uptime}`,
-    `Time      : ${time.timeString}`,
-    `Date      : ${time.dateString}`
+    `Nama Bot : \`${config.botName}\``,
+    `Versi : \`v${config.botVersion}\``,
+    `Prefix : ${prefixMode}`,
+    `Aktif : \`${sys.uptime}\``,
+    `Waktu : \`${time.timeString}\``,
+    `Tanggal : \`${time.dayName}, ${time.dateString}\``
   ])
 
-  const systemBox = box('System Info', [
-    `Baileys   : ${sys.baileyVersion}`,
-    `Package   : ${sys.baileysName}`,
-    `Platform  : ${sys.type} (${sys.arch})`,
-    `CPU Model : ${sys.cpuModel}`,
-    `CPU Cores : ${sys.cpuCores} Cores`,
-    `Memory    : ${sys.usedRam} / ${sys.totalRam}`,
-    `Node.js   : ${sys.nodeVersion}`
+  const systemBox = box('Info Sistem', [
+    `Baileys : \`${sys.baileysName}\` (\`v${sys.baileyVersion}\`)`,
+    `Platform : \`${sys.type} (${sys.arch})\``,
+    `CPU : ${sys.cpuModel} (\`${sys.cpuCores} Core\`)`,
+    `Memori : \`${sys.usedRam} / ${sys.totalRam}\``,
+    `Node.js : \`${sys.nodeVersion}\``
   ])
 
-  const menuBox = box('Menu Categories', categories.map((cat) => `${usedPrefix}menu ${cat}`))
+  const menuBox = box(
+    'Kategori Menu',
+    categories.map((cat) => `\`${usedPrefix}${command} ${cat}\``)
+  )
 
   const caption = `${botBox}\n\n${systemBox}\n\n${menuBox}`
-
   const mediaDir = './media'
 
-  // 1. Load video buffer into RAM if not already cached
   if (!cachedVideoBuffer) {
     const targetVideo = [
       path.join(mediaDir, 'menu_gif.mp4'),
@@ -118,7 +131,6 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
     }
   }
 
-  // 2. Load audio buffer into RAM if not already cached
   if (!cachedAudioBuffer) {
     const targetAudio = [
       path.join(mediaDir, 'menu_voice.ogg'),
@@ -131,7 +143,6 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
     }
   }
 
-  // ─── DISPATCH INSTANT VIDEO VIA PRE-UPLOADED CDN CACHE ─────────────────────
   if (cachedVideoBuffer) {
     if (!preUploadedVideo) {
       const media = await prepareWAMessageMedia(
@@ -146,7 +157,7 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
       {
         videoMessage: {
           ...preUploadedVideo,
-          caption: caption,
+          caption,
           contextInfo: {
             isForwarded: true,
             forwardingScore: 9999,
@@ -166,7 +177,6 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
     await m.reply(caption)
   }
 
-  // ─── DISPATCH INSTANT AUDIO PTT VIA PRE-UPLOADED CDN CACHE ─────────────────
   if (cachedAudioBuffer) {
     if (!preUploadedAudio) {
       const media = await prepareWAMessageMedia(
@@ -196,7 +206,7 @@ const handler = async (m, { conn, args, usedPrefix, plugins }) => {
   }
 }
 
-handler.help = ['menu']
+handler.help = ['menu [kategori]', 'help [kategori]']
 handler.tags = ['general']
 handler.command = ['menu', 'help']
 

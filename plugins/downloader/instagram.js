@@ -1,234 +1,329 @@
-import axios from 'axios'
-import { createContext, runInContext } from 'node:vm'
-import { webcrypto } from 'node:crypto'
+import {
+  safeFetch,
+  convertBufferToMp3,
+  probeVideoMetadata
+} from '../../utils/myfunction.js'
 
-// ── HTTP headers mimicking a real browser ──
-const BROWSER_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-  'Accept': 'application/json, text/plain, */*',
-  'Origin': 'https://sssinstagram.com',
-  'Referer': 'https://sssinstagram.com/'
+const IG_URL_REGEX = /https?:\/\/(?:www\.|m\.)?instagram\.com\/((?:p|reel|reels|tv)\/[A-Za-z0-9_-]+|stories\/[A-Za-z0-9._-]+\/\d+)[^\s]*/i
+const INSTAFIX_MIRRORS = [
+  'https://www.eeinstagram.com',
+  'https://www.uuinstagram.com',
+  'https://www.kkinstagram.com'
+]
+const EMBED_HEADERS = {
+  'User-Agent': 'TelegramBot (like TwitterBot)',
+  'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+}
+const VALID_MODES = ['mp3', 'mp4']
+
+// Decode common HTML entities in OpenGraph meta tag attributes.
+function decodeHtmlEntities(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#x2F;/g, '/')
 }
 
-// ── Solver: resolve Turnstile captcha via JH-Solver (free, no API key) ──
-async function solveTurnstile() {
-  const { data: task } = await axios.post('https://cap.jhx.my.id/api/createTask', {
-    url: 'https://sssinstagram.com/',
-    type: 'turnstile-min',
-    sitekey: '0x4AAAAAABidZPD0BFP2LVxa'
+// Trim long source captions cleanly to avoid flooding WhatsApp chat bubbles.
+function trimCaption(raw, maxLen = 800) {
+  const clean = String(raw || '').trim()
+  if (!clean) return ''
+  return clean.length > maxLen ? `${clean.slice(0, maxLen).trimEnd()}...` : clean
+}
+
+// Extract a meta tag content value by property or name attribute.
+function extractMeta(html, key) {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const patterns = [
+    new RegExp(`<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']*)["']`, 'i'),
+    new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+(?:property|name)=["']${escaped}["']`, 'i')
+  ]
+  for (const re of patterns) {
+    const match = html.match(re)
+    if (match?.[1]) return decodeHtmlEntities(match[1])
+  }
+  return ''
+}
+
+// Sanitize author name into a clean MP3 filename stem.
+function sanitizeFileName(raw, fallback = 'instagram_audio') {
+  const cleaned = String(raw || '')
+    .replace(/[<>:"/\\|?*\x00-\x1F@]/g, '')
+    .replace(/\s+/g, '_')
+    .trim()
+    .slice(0, 50)
+  return cleaned || fallback
+}
+
+// Resolve an absolute media URL from a mirror origin and relative or absolute path.
+function resolveMirrorUrl(origin, value) {
+  if (!value) return null
+  if (/^https?:\/\//i.test(value)) return value
+  return `${origin}${value.startsWith('/') ? '' : '/'}${value}`
+}
+
+// Download a media URL and return its buffer plus detected media kind (video or image).
+async function downloadResolvedMedia(mediaUrl) {
+  const res = await safeFetch(mediaUrl, {
+    headers: EMBED_HEADERS,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(25000)
   })
-  if (!task.success) throw new Error('Captcha solver rejected the task.')
+  if (!res?.ok) return null
 
-  for (let i = 0; i < 30; i++) {
-    await new Promise(r => setTimeout(r, 2000))
-    const { data: result } = await axios.post('https://cap.jhx.my.id/api/getResult', { jobId: task.jobId })
-    if (result.status === 'ready' && result.solution?.token) return result.solution.token
-    if (result.status === 'failed') throw new Error('Captcha solver failed to produce a token.')
+  const ct = (res.headers.get('content-type') || '').toLowerCase()
+  if (!ct.startsWith('video/') && !ct.startsWith('image/') && !ct.startsWith('application/octet-stream')) {
+    return null
   }
-  throw new Error('Captcha solving timed out after 60 seconds.')
+
+  const buffer = Buffer.from(await res.arrayBuffer())
+  if (buffer.length < 512) return null
+
+  const isVideo =
+    ct.startsWith('video/') ||
+    (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp')
+
+  return { type: isVideo ? 'video' : 'image', buffer }
 }
 
-// ── Exchange raw Turnstile token for a wh-cf-token via the API ──
-async function exchangeToken(captchaToken) {
-  const { data } = await axios.post(
-    'https://api-wh.sssinstagram.com/api/cf',
-    `cfToken=${encodeURIComponent(captchaToken)}`,
-    { headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/x-www-form-urlencoded' } }
-  )
-  if (!data.result) throw new Error('Token exchange failed — the backend rejected the captcha token.')
-  return data.result
+// Probe carousel slides (/videos/<code>/i or /images/<code>/i) when InstaFix serves a /grid/ collage.
+async function fetchCarouselSlides(origin, shortcode) {
+  const items = []
+  for (let i = 1; i <= 10; i++) {
+    const vid = await downloadResolvedMedia(`${origin}/videos/${shortcode}/${i}`)
+    if (vid) {
+      items.push(vid)
+      continue
+    }
+    const img = await downloadResolvedMedia(`${origin}/images/${shortcode}/${i}`)
+    if (img) {
+      items.push(img)
+      continue
+    }
+    break
+  }
+  return items
 }
 
-// ── Extract the request-signing function from the sssinstagram webpack bundle ──
-async function getSignatureFunction() {
-  let chunkId = 'a8161cb908c227fb'
+// Fetch Instagram post/reel/carousel media via open-source InstaFix OpenGraph mirrors (no captcha).
+async function fetchInstagramMedia(igPath) {
+  const shortcodeMatch = igPath.match(/^(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i)
+  const shortcode = shortcodeMatch ? shortcodeMatch[1] : null
 
-  const { data: mainHtml } = await axios.get('https://sssinstagram.com/', { headers: BROWSER_HEADERS })
-  const appId = mainHtml.match(/\/js\/app\.js\?id=([a-zA-Z0-9]+)/)?.[1]
-  if (appId) {
-    const { data: appJs } = await axios.get(`https://sssinstagram.com/js/app.js?id=${appId}`, { headers: BROWSER_HEADERS })
-    chunkId = appJs.match(/54:\s*"([a-zA-Z0-9]+)"/)?.[1] || chunkId
-  }
-
-  const { data: chunkCode } = await axios.get(`https://sssinstagram.com/js/link.chunk.js?ch=${chunkId}`, { headers: BROWSER_HEADERS })
-
-  // Build a minimal browser-like sandbox for the webpack chunk
-  const ctx = {
-    crypto: webcrypto,
-    fetch: async () => ({ json: async () => ({ msec: Date.now() / 1000 }) }),
-    atob, btoa, TextDecoder, TextEncoder, Uint8Array, Array, String, Number,
-    RegExp, Set, Error, TypeError, Promise, isNaN, parseInt, Date, Math, JSON,
-    setTimeout: (f, t) => {
-      const id = setTimeout(f, t)
-      if (id?.unref) id.unref()
-      return id
-    },
-    setInterval: (f, t) => {
-      const id = setInterval(f, t)
-      if (id?.unref) id.unref()
-      return id
-    },
-    clearTimeout, clearInterval
-  }
-  ctx.window = ctx.self = ctx.globalThis = ctx.top = ctx.document = ctx.location = ctx.navigator = ctx
-  ctx.href = 'https://sssinstagram.com/'
-  ctx.hostname = 'sssinstagram.com'
-  ctx.userAgent = BROWSER_HEADERS['User-Agent']
-  ctx.webpackChunk = []
-
-  createContext(ctx)
-  runInContext(chunkCode, ctx)
-
-  const webpackEngine = ctx.webpackChunk?.[0]?.[1]
-  if (!webpackEngine) throw new Error('Failed to load the sssinstagram webpack module.')
-
-  const moduleCache = {}
-  const requireModule = (id) => {
-    if (moduleCache[id]) return moduleCache[id].exports
-    const mod = { exports: {} }
-    moduleCache[id] = mod
-    webpackEngine[id](mod, mod.exports, requireModule)
-    return mod.exports
-  }
-  requireModule.d = (exports, def) => {
-    Object.keys(def).forEach(k => {
-      if (!Object.prototype.hasOwnProperty.call(exports, k)) {
-        Object.defineProperty(exports, k, { enumerable: true, get: def[k] })
-      }
+  for (const origin of INSTAFIX_MIRRORS) {
+    const res = await safeFetch(`${origin}/${igPath}/`, {
+      headers: EMBED_HEADERS,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(15000)
     })
-  }
-  requireModule.r = (exports) => {
-    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
-    Object.defineProperty(exports, '__esModule', { value: true })
-  }
+    if (!res?.ok) continue
 
-  const targetModule = requireModule(7027)
-  const resolved = await (targetModule.default || targetModule)
-  if (typeof resolved !== 'function') {
-    throw new Error('Failed to resolve the sssinstagram payload signer function.')
-  }
-  return resolved
-}
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
 
-// ── Core: download media from an Instagram URL via sssinstagram API ──
-async function fetchInstagramMedia(targetUrl) {
-  const isStory = targetUrl.includes('/stories/')
-  const apiEndpoint = isStory
-    ? 'https://api-wh.sssinstagram.com/api/v1/instagram/story'
-    : 'https://api-wh.sssinstagram.com/api/convert'
-
-  const generateSignature = await getSignatureFunction()
-  const requestPayload = await generateSignature(
-    isStory ? { url: targetUrl } : { target_url: targetUrl }
-  )
-
-  let captchaToken = await solveTurnstile()
-  let whToken = await exchangeToken(captchaToken)
-
-  const doFetch = (token) => axios.post(apiEndpoint, requestPayload, {
-    headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json', 'wh-cf-token': token },
-    validateStatus: () => true
-  })
-
-  let res = await doFetch(whToken)
-
-  // Retry once if captcha is stale
-  if (res.status === 422 || res.data?.code === 'CAPTCHA_REQUIRED') {
-    captchaToken = await solveTurnstile()
-    whToken = await exchangeToken(captchaToken)
-    res = await doFetch(whToken)
-  }
-
-  const responseData = isStory ? res.data?.result : res.data
-  if (!Array.isArray(responseData) || responseData.length === 0) {
-    throw new Error(res.data?.message || 'The server returned no media for this URL.')
-  }
-
-  const author = isStory
-    ? (responseData[0].user?.username || 'unknown')
-    : (responseData[0].meta?.username || 'unknown')
-  const caption = isStory ? '' : (responseData[0].meta?.title || '')
-
-  const mediaList = []
-  for (const item of responseData) {
-    if (isStory) {
-      const videos = item.video_versions || []
-      const images = item.image_versions2?.candidates || []
-      if (videos.length) mediaList.push({ type: 'video', url: videos[0].url_wrapped || videos[0].url })
-      else if (images.length) mediaList.push({ type: 'image', url: images[0].url_wrapped || images[0].url })
-    } else {
-      const assets = Array.isArray(item.url) ? item.url : []
-      for (const asset of assets) {
-        const type = (asset.type === 'mp4' || asset.ext === 'mp4') ? 'video' : 'image'
-        mediaList.push({ type, url: asset.url })
+    if (ct.startsWith('video/') || ct.startsWith('image/')) {
+      const buffer = Buffer.from(await res.arrayBuffer())
+      if (buffer.length >= 512) {
+        const isVideo = ct.startsWith('video/') || (buffer.length >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp')
+        return {
+          author: 'instagram',
+          caption: '',
+          media: [{ type: isVideo ? 'video' : 'image', buffer }]
+        }
       }
+      continue
+    }
+
+    const html = await res.text()
+    const rawAuthor = extractMeta(html, 'twitter:title') || extractMeta(html, 'og:title') || ''
+    const author = rawAuthor.replace(/^@/, '').trim() || 'instagram'
+    const caption = extractMeta(html, 'og:description').trim()
+
+    const ogVideo =
+      extractMeta(html, 'og:video:secure_url') ||
+      extractMeta(html, 'og:video') ||
+      extractMeta(html, 'twitter:player:stream')
+    const ogImage = extractMeta(html, 'og:image') || extractMeta(html, 'twitter:image')
+
+    const media = []
+
+    if (ogVideo) {
+      const videoUrl = resolveMirrorUrl(origin, ogVideo)
+      const item = await downloadResolvedMedia(videoUrl)
+      if (item) media.push(item)
+    }
+
+    if (media.length === 0 && shortcode && ogImage.includes('/grid/')) {
+      const slides = await fetchCarouselSlides(origin, shortcode)
+      if (slides.length > 0) media.push(...slides)
+    }
+
+    if (media.length === 0 && ogImage) {
+      const imageUrl = resolveMirrorUrl(origin, ogImage)
+      const item = await downloadResolvedMedia(imageUrl)
+      if (item) media.push(item)
+    }
+
+    if (media.length > 0) {
+      return { author, caption, media }
     }
   }
 
-  if (mediaList.length === 0) throw new Error('No downloadable media found in the server response.')
-
-  return { author, caption, media: mediaList }
+  throw new Error('Gagal mengambil media Instagram. Pastikan postingan bersifat publik dan tautan masih aktif.')
 }
 
-// ── Plugin handler ──
-const handler = async (m, { conn, text, command, usedPrefix }) => {
-  // 1. GUARD — contextual explanation when input is missing.
-  if (!text) {
+const handler = async (m, { conn, args, text, command, usedPrefix }) => {
+  // 1. GUARD — tampilkan panduan lengkap bila input kosong.
+  if (!text || !text.trim()) {
     return await m.reply(
-      `*Instagram Downloader*\n\n` +
-      `Download posts, reels, carousels, and stories from Instagram.\n` +
-      `For stories, you can provide either a full story URL or just the username.\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} https://www.instagram.com/p/ABC123/\n` +
-      `${usedPrefix}${command} https://www.instagram.com/reel/XYZ789/\n` +
-      `${usedPrefix}${command} username`
+      `*Pengunduh Instagram*\n\n` +
+      `Unduh postingan, reels, dan carousel publik Instagram kualitas HD beserta audio MP3 untuk video.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} <tautan>\`\n` +
+      `\`${usedPrefix}${command} <mp3|mp4> <tautan>\`\n\n` +
+      `*Mode Opsional:*\n` +
+      `- Tanpa mode : Kirim media HD + audio \`MP3\` (jika video bersuara)\n` +
+      `- \`mp4\` : Kirim media HD saja\n` +
+      `- \`mp3\` : Kirim audio \`MP3\` saja\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} https://www.instagram.com/p/ABC123/\`\n` +
+      `\`${usedPrefix}${command} https://www.instagram.com/reel/XYZ789/\``
     )
   }
 
-  // 2. VALIDATE — resolve the target URL from user input.
-  let targetUrl = text.trim().match(/https?:\/\/(www\.)?instagram\.com[^\s]+/i)?.[0]
+  // 2. VALIDATE — periksa keabsahan tautan Instagram dan mode opsional.
+  const match = text.trim().match(IG_URL_REGEX)
+  const rawUrl = match ? match[0] : ''
+  const nonUrlTokens = args.filter((token) => !IG_URL_REGEX.test(token))
 
-  if (!targetUrl) {
-    // Treat bare input as a username for story download
-    const cleanUsername = text.trim().replace(/^@/, '').split(/[\/?#\s]/)[0]
-    if (!cleanUsername) {
+  if (nonUrlTokens.length > 1 || (nonUrlTokens.length === 1 && !VALID_MODES.includes(nonUrlTokens[0].toLowerCase()))) {
+    const invalidArg = nonUrlTokens.join(' ')
+    if (rawUrl) {
       return await m.reply(
-        `*Invalid Input*\n\n` +
-        `Please provide a valid Instagram URL or a username for story download.\n\n` +
-        `Example:\n` +
-        `${usedPrefix}${command} https://www.instagram.com/p/ABC123/\n` +
-        `${usedPrefix}${command} username`
+        `*Mode Tidak Valid*\n\n` +
+        `Mode \`${invalidArg}\` tidak dikenali.\n` +
+        `Mode opsional yang tersedia hanya \`mp3\` atau \`mp4\`.\n\n` +
+        `*Contoh:*\n` +
+        `\`${usedPrefix}${command} ${rawUrl}\`\n` +
+        `\`${usedPrefix}${command} mp3 ${rawUrl}\``
       )
     }
-    targetUrl = `https://www.instagram.com/stories/${cleanUsername}/`
-  } else if (targetUrl.includes('/stories/')) {
-    const storyMatch = targetUrl.match(/\/stories\/([^\/?#]+)/)
-    if (storyMatch) targetUrl = `https://www.instagram.com/stories/${storyMatch[1]}/`
   }
 
-  // 3. WORK — fetch media from sssinstagram API. No try/catch; let failures throw.
-  const { author, caption, media } = await fetchInstagramMedia(targetUrl)
+  if (!match) {
+    return await m.reply(
+      `*Tautan Instagram Tidak Valid*\n\n` +
+      `Masukkan tautan postingan, reels, IGTV, atau story publik Instagram yang valid.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} <tautan>\`\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} https://www.instagram.com/p/ABC123/\`\n` +
+      `\`${usedPrefix}${command} https://www.instagram.com/reel/XYZ789/\``
+    )
+  }
 
-  // 5. DELIVER — send each media item back.
-  const captionText = caption
-    ? `*Instagram - @${author}*\n\n${caption}`
-    : `*Instagram - @${author}*`
+  const explicitMode = nonUrlTokens.length === 1 ? nonUrlTokens[0].toLowerCase() : 'both'
+  const wantVisual = explicitMode !== 'mp3'
+  const wantAudio = explicitMode !== 'mp4'
+  const igPath = match[1].replace(/\/+$/, '')
+
+  // 3. WORK — ambil seluruh media HD dari mirror InstaFix.
+  const { author, caption, media } = await fetchInstagramMedia(igPath)
+
+  const videoCount = media.filter((item) => item.type === 'video').length
+  const imageCount = media.length - videoCount
+
+  let mediaLabel = 'Media HD'
+  if (media.length === 1) {
+    mediaLabel = videoCount === 1 ? 'Video HD' : 'Foto HD'
+  } else if (videoCount > 0 && imageCount > 0) {
+    mediaLabel = `${media.length} Media HD (${videoCount} Video, ${imageCount} Foto)`
+  } else if (videoCount > 1) {
+    mediaLabel = `${videoCount} Video HD`
+  } else {
+    mediaLabel = `${imageCount} Foto HD`
+  }
+
+  const infoLines = [
+    `- Akun : \`@${author}\``,
+    `- Media : \`${mediaLabel}\``
+  ]
+  if (wantAudio && videoCount > 0) {
+    infoLines.push(`- Audio : \`MP3\``)
+  }
+
+  const cleanCaption = trimCaption(caption)
+  const captionText = `*Instagram*\n\n${infoLines.join('\n')}${cleanCaption ? `\n\n${cleanCaption}` : ''}`
+  const audioStem = sanitizeFileName(author, 'instagram_audio')
+
+  // 4. DELIVER — kirim media HD dan langsung ekstrak + kirim audio MP3 jika ada trek suara.
+  let lastSend = null
+  let audioSentCount = 0
 
   for (let i = 0; i < media.length; i++) {
     const item = media[i]
-    const buffer = await axios.get(item.url, { responseType: 'arraybuffer', headers: BROWSER_HEADERS })
-      .then(r => Buffer.from(r.data))
-
     const isFirst = i === 0
-    const msgPayload = item.type === 'video'
-      ? { video: buffer, ...(isFirst && { caption: captionText }) }
-      : { image: buffer, ...(isFirst && { caption: captionText }) }
 
-    await conn.sendMessage(m.chat, msgPayload, { quoted: m })
+    if (item.type === 'video') {
+      const { hasAudio, ...videoMeta } = await probeVideoMetadata(item.buffer)
+      const mp3Promise = wantAudio && hasAudio ? convertBufferToMp3(item.buffer) : Promise.resolve(null)
+
+      if (wantVisual) {
+        lastSend = await conn.sendMessage(
+          m.chat,
+          {
+            video: item.buffer,
+            hd: true,
+            mimetype: 'video/mp4',
+            ...videoMeta,
+            ...(isFirst ? { caption: captionText } : {})
+          },
+          { quoted: m }
+        )
+      }
+
+      const mp3 = await mp3Promise
+      if (mp3?.buffer) {
+        audioSentCount++
+        const suffix = videoCount > 1 ? `_${audioSentCount}` : ''
+        lastSend = await conn.sendMessage(
+          m.chat,
+          {
+            audio: mp3.buffer,
+            mimetype: 'audio/mpeg',
+            fileName: `${audioStem}${suffix}.mp3`,
+            ptt: false
+          },
+          { quoted: m }
+        )
+      }
+    } else if (wantVisual) {
+      lastSend = await conn.sendMessage(
+        m.chat,
+        {
+          image: item.buffer,
+          hd: true,
+          ...(isFirst ? { caption: captionText } : {})
+        },
+        { quoted: m }
+      )
+    }
   }
+
+  if (explicitMode === 'mp3' && audioSentCount === 0) {
+    return await m.reply(
+      `*Audio Tidak Tersedia*\n\n` +
+      `Postingan Instagram tersebut berupa foto atau video tanpa trek suara sehingga audio \`MP3\` tidak tersedia.`
+    )
+  }
+
+  return lastSend
 }
 
-handler.help = ['ig <url|username>', 'instagram <url>']
+handler.help = ['ig <tautan>', 'instagram <tautan>']
 handler.tags = ['downloader']
 handler.command = ['ig', 'igdl', 'instagram', 'igstory']
 

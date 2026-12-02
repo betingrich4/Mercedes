@@ -75,34 +75,41 @@ async function renderBratImage(text, { bgColor = '#ffffff', textColor = '#000000
 }
 
 const handler = async (m, { conn, text, usedPrefix, command }) => {
-  // 1. GUARD — contextual explanation when text input is missing.
-  if (!text) {
+  const cleanText = (text || '').trim()
+
+  // 1. GUARD — tampilkan panduan saat teks kosong.
+  if (!cleanText) {
     return await m.reply(
-      `*Brat Sticker*\n\n` +
-      `Convert your text into a Brat style sticker.\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} sample text`
+      `*Stiker Brat*\n\n` +
+      `Ubah teks menjadi stiker bergaya Brat (latar putih, teks hitam).\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} <teks>\`\n\n` +
+      `*Ketentuan:*\n` +
+      `- Panjang maksimal : \`100\` karakter\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} halo dunia\``
     )
   }
 
-  // 2. VALIDATE — contextual explanation when input length limit is exceeded.
-  if (text.length > 100) {
+  // 2. VALIDATE — tolak teks yang melebihi batas karakter.
+  if (cleanText.length > 100) {
     return await m.reply(
-      `*Input Too Long*\n\n` +
-      `The text must not exceed 100 characters.\n` +
-      `Your input contains ${text.length} characters.`
+      `*Teks Terlalu Panjang*\n\n` +
+      `Panjang teks maksimal \`100\` karakter.\n` +
+      `- Input kamu : \`${cleanText.length}\` karakter\n` +
+      `- Kelebihan : \`${cleanText.length - 100}\` karakter`
     )
   }
 
-  // 3. WORK — render locally with @napi-rs/canvas and convert to WebP sticker. No try/catch.
-  const imageBuffer = await renderBratImage(text, { bgColor: '#ffffff', textColor: '#000000' })
+  // 3. WORK — render gambar lokal dan konversi ke stiker WebP.
+  const imageBuffer = await renderBratImage(cleanText, { bgColor: '#ffffff', textColor: '#000000' })
   const stickerBuffer = await createSticker(imageBuffer)
 
-  // 4. DELIVER — return the send call.
+  // 4. DELIVER — kirim stiker hasil konversi.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 
-handler.help = ['brat <text>']
+handler.help = ['brat <teks>']
 handler.tags = ['fun']
 handler.command = ['brat']
 

@@ -6,17 +6,18 @@ import {
 import {
   downloadMedia,
   convertBufferToPtt,
+  convertBufferToAudioStickerOpus,
   extractViewOnceMessage,
-  getMessageContent
+  getMessageContent,
+  probeVideoMetadata
 } from '../../utils/myfunction.js'
-import { createSticker } from '../../utils/sticker.js'
+import { createSticker, getWebPDimensions } from '../../utils/sticker.js'
 import store from '../../utils/store.js'
 
 const CHANNEL_URL_REGEX = /(?:https?:\/\/)?(?:www\.)?(?:whatsapp\.com|wa\.me)\/channel\/([A-Za-z0-9_-]+)/i
 const CHANNEL_JID_REGEX = /^(\d{10,25})@newsletter$/i
 const CHANNEL_ID_REGEX = /^\d{10,25}$/
 
-// Check RIFF/WEBP container header bytes.
 function isWebPBuffer(buffer) {
   return (
     Buffer.isBuffer(buffer) &&
@@ -32,7 +33,6 @@ function isWebPBuffer(buffer) {
   )
 }
 
-// Inspect WebP chunks (VP8X animation bit, ANIM, ANMF) to detect animated stickers reliably.
 function isAnimatedWebP(buffer) {
   if (!isWebPBuffer(buffer)) return false
 
@@ -56,7 +56,6 @@ function isAnimatedWebP(buffer) {
   return false
 }
 
-// Parse a WhatsApp Channel invite link, newsletter JID, or numeric channel ID.
 function parseChannelTarget(rawInput) {
   if (!rawInput) return null
   const input = rawInput.trim()
@@ -78,7 +77,6 @@ function parseChannelTarget(rawInput) {
   return null
 }
 
-// Resolve channel metadata and verify whether the bot is an admin or owner.
 async function resolveChannelAccess(conn, target) {
   let metadata = await conn.newsletterMetadata(target.type, target.key)
   if (!metadata || !metadata.id) {
@@ -88,7 +86,6 @@ async function resolveChannelAccess(conn, target) {
   const channelJid = metadata.id
   let role = String(metadata.viewer_metadata?.role || '').toUpperCase()
 
-  // Invite lookups occasionally omit viewer_metadata; re-query by JID to confirm role.
   if (target.type === 'invite' && !role) {
     const jidMetadata = await conn.newsletterMetadata('jid', channelJid)
     if (jidMetadata?.id) {
@@ -97,7 +94,6 @@ async function resolveChannelAccess(conn, target) {
     }
   }
 
-  // Fallback to subscribed channel list if viewer_metadata.role is still absent.
   if (!role) {
     const subscribed = await conn.newsletterSubscribed()
     if (Array.isArray(subscribed)) {
@@ -122,10 +118,8 @@ async function resolveChannelAccess(conn, target) {
   }
 }
 
-// Inspect the quoted or current message to determine the content kind to push.
 function inspectSourceContent(m, extraText) {
   if (m.quoted) {
-    // Route all view-once replies through ExtracViewOnceMessageTYPE during the work phase.
     if (m.quoted.isViewOnce) {
       return {
         kind: 'viewonce',
@@ -165,10 +159,9 @@ function inspectSourceContent(m, extraText) {
       return { kind: 'text', text: quotedText }
     }
 
-    return { kind: 'unsupported', rawType: m.quoted.type || 'unknown' }
+    return { kind: 'unsupported', rawType: m.quoted.type || 'tidak diketahui' }
   }
 
-  // Allow media directly attached to the command message itself.
   if (m.msg?.imageMessage) {
     return { kind: 'image', msg: m.msg, node: m.msg.imageMessage, caption: extraText }
   }
@@ -179,7 +172,6 @@ function inspectSourceContent(m, extraText) {
     return { kind: 'document', msg: m.msg, node: m.msg.documentMessage, caption: extraText }
   }
 
-  // Allow direct text push without a reply when extra text is provided.
   if (extraText) {
     return { kind: 'text', text: extraText }
   }
@@ -187,14 +179,13 @@ function inspectSourceContent(m, extraText) {
   return null
 }
 
-// Build the newsletter-ready message payload for any supported content type.
 async function buildChannelPayload(conn, source) {
   if (source.kind === 'viewonce') {
     const extracted = await extractViewOnceMessage(conn, source.target)
     if (extracted.mediaType === 'text') {
       return {
         payload: { text: extracted.text },
-        label: 'View Once Text'
+        label: 'Teks Sekali Lihat'
       }
     }
     return await buildChannelPayload(conn, {
@@ -213,7 +204,7 @@ async function buildChannelPayload(conn, source) {
   if (source.kind === 'text') {
     return {
       payload: { text: source.text },
-      label: 'Text'
+      label: 'Teks'
     }
   }
 
@@ -229,17 +220,20 @@ async function buildChannelPayload(conn, source) {
         ...(node.width ? { width: node.width } : {}),
         ...(node.height ? { height: node.height } : {})
       },
-      label: 'Image'
+      label: 'Gambar'
     }
   }
 
   if (source.kind === 'video') {
     const isGif = Boolean(node.gifPlayback)
+    const { hasAudio: _hasAudio, ...probed } =
+      !node.width || !node.height || !node.seconds ? await probeVideoMetadata(rawBuffer) : {}
     return {
       payload: {
         video: rawBuffer,
         mimetype: node.mimetype || 'video/mp4',
         gifPlayback: isGif,
+        ...probed,
         ...(source.caption ? { caption: source.caption } : {}),
         ...(node.seconds ? { seconds: node.seconds } : {}),
         ...(node.width ? { width: node.width } : {}),
@@ -250,14 +244,17 @@ async function buildChannelPayload(conn, source) {
   }
 
   if (source.kind === 'ptv') {
+    const { hasAudio: _hasAudio, ...probed } =
+      !node.width || !node.height || !node.seconds ? await probeVideoMetadata(rawBuffer) : {}
     return {
       payload: {
         video: rawBuffer,
         mimetype: node.mimetype || 'video/mp4',
+        ...probed,
         ...(source.caption ? { caption: source.caption } : {}),
         ...(node.seconds ? { seconds: node.seconds } : {})
       },
-      label: 'Video'
+      label: 'Video Note'
     }
   }
 
@@ -265,12 +262,12 @@ async function buildChannelPayload(conn, source) {
     return {
       payload: {
         document: rawBuffer,
-        fileName: node.fileName || node.title || 'document',
+        fileName: node.fileName || node.title || 'dokumen',
         mimetype: node.mimetype || 'application/octet-stream',
         ...(source.caption ? { caption: source.caption } : {}),
         ...(node.pageCount ? { pageCount: node.pageCount } : {})
       },
-      label: `Document (${node.fileName || node.title || 'file'})`
+      label: `Dokumen (${node.fileName || node.title || 'berkas'})`
     }
   }
 
@@ -283,14 +280,11 @@ async function buildChannelPayload(conn, source) {
     if (isLottie) {
       stickerMimetype = node.mimetype || 'application/was'
     } else {
-      // Normalize non-WebP buffers into valid WebP; preserve original WebP for static, animated, and avatar stickers.
       stickerBuffer = isWebPBuffer(rawBuffer) ? rawBuffer : await createSticker(rawBuffer)
       isAnimated = Boolean(node.isAnimated) || isAnimatedWebP(stickerBuffer)
       stickerMimetype = 'image/webp'
     }
 
-    // Check whether this sticker carries an embedded audio track (audioStickerMessage).
-    // If WhatsApp stripped audioMessage inside quotedMessage, recover it from the SQLite message store.
     let audioNode = node.audioMessage || null
     if (!audioNode && source.quotedKey?.id && source.quotedKey?.remoteJid) {
       const storedRaw = await store.loadMessage(source.quotedKey.remoteJid, source.quotedKey.id)
@@ -303,24 +297,29 @@ async function buildChannelPayload(conn, source) {
 
     if (audioNode && (audioNode.directPath || audioNode.url)) {
       const rawAudio = await downloadMedia({ audioMessage: audioNode }, 'audio')
-      const ptt = await convertBufferToPtt(rawAudio)
+      const opus = await convertBufferToAudioStickerOpus(rawAudio)
+      const dims = isLottie ? { width: node.width || 512, height: node.height || 512 } : getWebPDimensions(stickerBuffer)
 
       return {
         isAudioSticker: true,
         stickerBuffer,
-        audioBuffer: ptt.buffer,
+        audioBuffer: opus.buffer,
         stickerOptions: {
           mimetype: stickerMimetype,
           isAnimated,
-          ...(isLottie ? { isLottie: true } : {}),
-          width: node.width || 512,
-          height: node.height || 512
+          isAvatar: false,
+          isAiSticker: false,
+          isLottie,
+          emojis: '🔊',
+          width: dims.width || node.width || 512,
+          height: dims.height || node.height || 512
         },
         audioOptions: {
           mimetype: 'audio/ogg; codecs=opus',
-          seconds: ptt.seconds || audioNode.seconds || 0
+          seconds: opus.seconds || audioNode.seconds || 0,
+          ...(opus.waveform?.length ? { waveform: opus.waveform } : {})
         },
-        label: 'Audio Sticker'
+        label: 'Stiker Audio'
       }
     }
 
@@ -334,7 +333,7 @@ async function buildChannelPayload(conn, source) {
           width: node.width || 512,
           height: node.height || 512
         },
-        label: 'Sticker (Lottie)'
+        label: 'Stiker (Lottie)'
       }
     }
 
@@ -346,12 +345,11 @@ async function buildChannelPayload(conn, source) {
         width: node.width || 512,
         height: node.height || 512
       },
-      label: isAnimated ? 'Sticker (Animated)' : 'Sticker (Static)'
+      label: isAnimated ? 'Stiker (Animasi)' : 'Stiker (Statis)'
     }
   }
 
   if (source.kind === 'audio') {
-    // Channels only support PTT voice notes, so all audio is transcoded to OGG/Opus with duration and waveform.
     const ptt = await convertBufferToPtt(rawBuffer)
     return {
       payload: {
@@ -361,14 +359,13 @@ async function buildChannelPayload(conn, source) {
         seconds: ptt.seconds || node.seconds || 0,
         waveform: ptt.waveform
       },
-      label: 'Voice Note (PTT)'
+      label: 'Pesan Suara (PTT)'
     }
   }
 
-  throw new Error(`Unsupported content kind: ${source.kind}`)
+  throw new Error(`Tipe konten tidak didukung: ${source.kind}`)
 }
 
-// Publish either standard content or an audioStickerMessage to the target channel.
 async function publishToChannel(conn, channelJid, built) {
   if (!built.isAudioSticker) {
     return await conn.sendMessage(channelJid, built.payload)
@@ -420,36 +417,33 @@ async function publishToChannel(conn, channelJid, built) {
 }
 
 const handler = async (m, { conn, args, command, usedPrefix }) => {
-  // 1. GUARD — contextual explanation when the channel link or ID is missing.
+  // 1. GUARD — tampilkan panduan lengkap bila target saluran kosong.
   if (!args[0]) {
     return await m.reply(
-      `*Channel Push*\n\n` +
-      `Publish a replied message to a WhatsApp Channel where the bot is an administrator.\n\n` +
-      `*Supported content:*\n` +
-      `- Text messages\n` +
-      `- Images, videos, GIFs, and video notes\n` +
-      `- Documents\n` +
-      `- All stickers (static, animated, avatar, and Lottie)\n` +
-      `- Audio and voice notes (auto-converted to PTT)\n\n` +
-      `Format: ${usedPrefix}${command} <channel_link|channel_id> [caption]\n\n` +
-      `Example:\n` +
-      `Reply to any message with ${usedPrefix}${command} https://whatsapp.com/channel/0029VaXXXXXX\n` +
-      `Reply to any message with ${usedPrefix}${command} 120363XXXXXXXXXX@newsletter`
+      `*Kirim ke Saluran (Push Channel)*\n\n` +
+      `Publikasikan pesan balasan atau teks langsung ke Saluran WhatsApp tempat bot menjadi admin.\n\n` +
+      `*Konten Didukung:*\n` +
+      `- Teks, gambar, video, GIF, video note, dan dokumen\n` +
+      `- Seluruh jenis stiker (statis, animasi, audio, dan Lottie)\n` +
+      `- Audio dan pesan suara (otomatis dikonversi ke \`PTT\`)\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} <tautan_saluran|id_saluran> [caption]\`\n\n` +
+      `*Contoh:*\n` +
+      `- Balas pesan dengan \`${usedPrefix}${command} https://whatsapp.com/channel/0029VaXXXXXX\`\n` +
+      `- Balas pesan dengan \`${usedPrefix}${command} 120363XXXXXXXXXX@newsletter\``
     )
   }
 
-  // 2. VALIDATE — check target channel syntax and verify replied or attached content exists.
+  // 2. VALIDATE — periksa format target saluran dan keberadaan konten.
   const target = parseChannelTarget(args[0])
   if (!target) {
     return await m.reply(
-      `*Invalid Channel Target*\n\n` +
-      `Provide a valid WhatsApp Channel invite link or channel ID.\n\n` +
-      `*Accepted formats:*\n` +
-      `- Invite link: https://whatsapp.com/channel/0029VaXXXXXX\n` +
-      `- Newsletter JID: 120363XXXXXXXXXX@newsletter\n` +
-      `- Numeric ID: 120363XXXXXXXXXX\n\n` +
-      `Example:\n` +
-      `Reply to a message with ${usedPrefix}${command} https://whatsapp.com/channel/0029VaXXXXXX`
+      `*Target Saluran Tidak Valid*\n\n` +
+      `Argumen \`${args[0]}\` bukan tautan undangan atau ID Saluran WhatsApp yang valid.\n\n` +
+      `*Format Diterima:*\n` +
+      `- Tautan undangan : \`https://whatsapp.com/channel/0029VaXXXXXX\`\n` +
+      `- Newsletter JID : \`120363XXXXXXXXXX@newsletter\`\n` +
+      `- ID numerik : \`120363XXXXXXXXXX\``
     )
   }
 
@@ -458,71 +452,70 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
 
   if (!source) {
     return await m.reply(
-      `*No Content Found*\n\n` +
-      `Reply to the message you want to push to the channel, or provide text after the channel link.\n\n` +
-      `Example:\n` +
-      `Reply to a message with ${usedPrefix}${command} ${args[0]}`
+      `*Konten Tidak Ditemukan*\n\n` +
+      `Balas pesan yang ingin dipublikasikan ke saluran, atau sertakan teks setelah target saluran.\n\n` +
+      `*Contoh:*\n` +
+      `Balas pesan dengan \`${usedPrefix}${command} ${args[0]}\``
     )
   }
 
   if (source.kind === 'unsupported') {
     return await m.reply(
-      `*Unsupported Media*\n\n` +
-      `The replied message type (${source.rawType}) cannot be pushed to a WhatsApp Channel.\n\n` +
-      `*Supported types:*\n` +
-      `- Text, image, video, GIF, video note\n` +
-      `- Document, sticker (static, animated, Lottie)\n` +
-      `- Audio and voice note`
+      `*Media Tidak Didukung*\n\n` +
+      `Tipe pesan yang dibalas (\`${source.rawType}\`) tidak dapat dikirim ke Saluran WhatsApp.\n\n` +
+      `*Tipe Didukung:*\n` +
+      `- Teks, gambar, video, GIF, video note\n` +
+      `- Dokumen, stiker (statis, animasi, audio, Lottie)\n` +
+      `- Audio dan pesan suara`
     )
   }
 
-  // Verify channel existence, active state, and bot admin role before notifying or processing media.
   const channel = await resolveChannelAccess(conn, target)
 
   if (!channel.found) {
     return await m.reply(
-      `*Channel Not Found*\n\n` +
-      `The specified WhatsApp Channel could not be resolved.\n` +
-      `Verify that the invite link or channel ID is valid and try again.`
+      `*Saluran Tidak Ditemukan*\n\n` +
+      `Saluran WhatsApp target tidak dapat ditemukan.\n` +
+      `Pastikan tautan undangan atau ID saluran benar dan masih aktif.`
     )
   }
 
   if (channel.state !== 'ACTIVE') {
     return await m.reply(
-      `*Channel Unavailable*\n\n` +
-      `This channel is currently inactive and cannot accept new posts.\n\n` +
-      `- Channel : ${channel.name}\n` +
-      `- Status  : ${channel.state}`
+      `*Saluran Tidak Aktif*\n\n` +
+      `Saluran tujuan sedang tidak aktif sehingga tidak dapat menerima kiriman baru.\n\n` +
+      `- Saluran : ${channel.name}\n` +
+      `- Status : \`${channel.state}\``
     )
   }
 
   if (!channel.isAdmin) {
     return await m.reply(
-      `*Bot Permission Required*\n\n` +
-      `The bot is not an administrator of this channel and cannot publish messages.\n\n` +
-      `- Channel  : ${channel.name}\n` +
-      `- ID       : ${channel.jid}\n` +
-      `- Bot Role : ${channel.role}\n\n` +
-      `Promote the bot account to channel admin before pushing content.`
+      `*Izin Bot Diperlukan*\n\n` +
+      `Akun bot bukan admin pada saluran tersebut sehingga tidak memiliki izin publikasi.\n\n` +
+      `- Saluran : ${channel.name}\n` +
+      `- ID : \`${channel.jid}\`\n` +
+      `- Peran Bot : \`${channel.role}\``
     )
   }
 
-  // 3. WORK — prepare content and publish to the channel. No try/catch.
+  // 3. WORK — bangun payload konten dan publikasikan ke saluran.
   const built = await buildChannelPayload(conn, source)
   await publishToChannel(conn, channel.jid, built)
 
-  // 5. DELIVER — confirm successful publication.
+  // 4. DELIVER — kirim konfirmasi publikasi berhasil.
   return await m.reply(
-    `*Channel Push Completed*\n\n` +
-    `Your content has been published to the channel.\n\n` +
-    `- Channel : ${channel.name}\n` +
-    `- ID      : ${channel.jid}\n` +
-    `- Role    : ${channel.role}\n` +
-    `- Type    : ${built.label}`
+    `*Publikasi Saluran Berhasil*\n\n` +
+    `Konten telah dipublikasikan ke saluran tujuan.\n\n` +
+    `*Detail:*\n` +
+    `- Saluran : ${channel.name}\n` +
+    `- ID : \`${channel.jid}\`\n` +
+    `- Peran : \`${channel.role}\`\n` +
+    `- Tipe : \`${built.label}\``
   )
 }
 
-handler.help = ['pushch <link|id>']
+handler.help = ['pushch <tautan|id>']
 handler.tags = ['owner']
 handler.command = ['pushch', 'sendch', 'chpush']
 handler.owner = true

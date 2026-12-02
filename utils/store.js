@@ -14,9 +14,14 @@ if (!fs.existsSync(DB_DIR)) {
 
 const DB_PATH = path.join(DB_DIR, 'session.db')
 
-// ─── INITIALIZE SQLITE DATABASE (WAL MODE FOR HIGH CONCURRENCY) ───────────────
+// ─── INITIALIZE SQLITE DATABASE (TUNED WAL MODE FOR HIGH CONCURRENCY) ─────────
 const db = new Database(DB_PATH)
 db.pragma('journal_mode = WAL')
+db.pragma('synchronous = NORMAL')
+db.pragma('busy_timeout = 5000')
+db.pragma('temp_store = MEMORY')
+db.pragma('cache_size = -64000')
+db.pragma('mmap_size = 268435456')
 
 // ─── DDL: SCHEMA DEFINITIONS ──────────────────────────────────────────────────
 db.exec(`
@@ -96,6 +101,10 @@ db.exec(`
     processedAt INTEGER NOT NULL,
     PRIMARY KEY (remoteJid, id)
   );
+
+  CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id);
+  CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+  CREATE INDEX IF NOT EXISTS idx_processed_at ON processed_messages(processedAt);
 `)
 
 // ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
@@ -239,11 +248,12 @@ export const msgRetryCounterCache = {
 const processedMsgSet = new Set()
 const MAX_PROCESSED_KEYS = 5000
 
-export function isMessageProcessed(remoteJid, id) {
+export function isMessageProcessed(remoteJid, id, checkDisk = true) {
   if (!id) return false
   const jid = remoteJid || ''
   const key = `${jid}:${id}`
   if (processedMsgSet.has(key)) return true
+  if (!checkDisk) return false
   try {
     const row = stmts.hasProcessedMsg.get(jid, id)
     if (row) {
@@ -254,7 +264,7 @@ export function isMessageProcessed(remoteJid, id) {
   return false
 }
 
-export function markMessageProcessed(remoteJid, id) {
+export function markMessageProcessed(remoteJid, id, persist = true) {
   if (!id) return
   const jid = remoteJid || ''
   const key = `${jid}:${id}`
@@ -263,6 +273,7 @@ export function markMessageProcessed(remoteJid, id) {
     const firstKey = processedMsgSet.keys().next().value
     processedMsgSet.delete(firstKey)
   }
+  if (!persist) return
   try {
     stmts.insertProcessedMsg.run(jid, id, Date.now())
   } catch {}
@@ -289,27 +300,24 @@ export const store = {
     return await useSqliteAuthState({ database: db })
   },
 
-  // Auto-prune obsolete signal pre-keys & expired messages
+  // Auto-prune expired messages safely WITHOUT touching live Signal pre-keys.
+  // Deleting pre-keys mid-session breaks Signal decryption and triggers status 500 badSession disconnects.
   pruneSessionKeys: async () => {
     try {
-      const row = db.prepare("SELECT value FROM creds WHERE key = '__creds__' LIMIT 1").get()
-      if (row) {
-        const credsData = JSON.parse(row.value)
-        const firstUnuploaded = credsData.firstUnuploadedPreKeyId || 0
-        if (firstUnuploaded > 50) {
-          const minKeepId = firstUnuploaded - 30
-          db.prepare(`
-            DELETE FROM signal_keys
-            WHERE type = 'pre-key' AND CAST(id AS INTEGER) < ?
-          `).run(minKeepId)
-        }
-      }
-
       const threeDaysAgo = Math.floor(Date.now() / 1000) - (3 * 24 * 60 * 60)
-      db.prepare("DELETE FROM messages WHERE timestamp < ?").run(threeDaysAgo)
+      db.prepare('DELETE FROM messages WHERE timestamp < ?').run(threeDaysAgo)
     } catch {
       // Ignore background pruning errors
     }
+  },
+
+  close: () => {
+    try {
+      db.pragma('wal_checkpoint(TRUNCATE)')
+    } catch {}
+    try {
+      db.close()
+    } catch {}
   },
 
   // 2. Bind Socket Events to SQLite tables
@@ -359,9 +367,18 @@ export const store = {
     })
 
     ev.on('messages.upsert', ({ messages }) => {
+      if (!Array.isArray(messages) || messages.length === 0) return
       const tx = db.transaction((list) => {
         for (const m of list) {
           if (!m.message) continue
+          // Skip high-frequency protocol/reaction noise to cut SQLite WAL write load in half.
+          const keys = Object.keys(m.message)
+          if (
+            keys.length > 0 &&
+            keys.every((k) => k === 'protocolMessage' || k === 'reactionMessage' || k === 'messageContextInfo')
+          ) {
+            continue
+          }
           stmts.insertMessage.run({
             id: m.key.id,
             remoteJid: m.key.remoteJid,
@@ -447,6 +464,18 @@ export const store = {
   getGroupMetadata: (groupId) => {
     const row = stmts.getGroup.get(groupId)
     return row ? JSON.parse(row.metadata) : null
+  },
+
+  saveGroupMetadata: (groupId, metadata) => {
+    if (!groupId || !metadata) return
+    try {
+      stmts.upsertGroup.run({
+        id: groupId,
+        subject: metadata.subject || 'Unknown Group',
+        metadata: JSON.stringify(metadata),
+        updatedAt: Date.now()
+      })
+    } catch {}
   },
 
   // 4. User Management Methods

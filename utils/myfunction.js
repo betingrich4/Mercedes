@@ -18,15 +18,33 @@ import store from './store.js'
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
 
+// Ensure elaina-baileys internal spawn('ffmpeg') resolves bundled ffmpeg-static on Windows/Linux.
+if (ffmpegPath) {
+  const ffmpegDir = path.dirname(ffmpegPath)
+  if (!String(process.env.PATH || '').includes(ffmpegDir)) {
+    process.env.PATH = `${ffmpegDir}${path.delimiter}${process.env.PATH || ''}`
+  }
+}
+
+const DEFAULT_CONFIG = {
+  botName: 'habNoir',
+  ownerNumbers: [],
+  prefix: { multi: true, single: '!', list: ['!', '.', '/', '#'] }
+}
+
+let cachedConfig = null
+
+export function invalidateConfigCache() {
+  cachedConfig = null
+}
+
 export function getConfig() {
+  if (cachedConfig) return cachedConfig
   try {
-    return JSON.parse(fs.readFileSync('./config.json', 'utf8'))
+    cachedConfig = JSON.parse(fs.readFileSync('./config.json', 'utf8'))
+    return cachedConfig
   } catch {
-    return {
-      botName: 'habNoir',
-      ownerNumbers: [],
-      prefix: { multi: true, single: '!', list: ['!', '.', '/', '#'] }
-    }
+    return DEFAULT_CONFIG
   }
 }
 
@@ -102,11 +120,11 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
   }
 
   const stream = await downloadContentFromMessage(target, cleanType)
-  let buffer = Buffer.from([])
+  const chunks = []
   for await (const chunk of stream) {
-    buffer = Buffer.concat([buffer, chunk])
+    chunks.push(chunk)
   }
-  return buffer
+  return Buffer.concat(chunks)
 }
 
 // ─── VIEW-ONCE EXTRACTOR (ELAINA-BAILEYS ExtracViewOnceMessageTYPE + SQLITE) ─
@@ -210,14 +228,44 @@ class FallbackExtracViewOnceMessageTYPE {
 const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || FallbackExtracViewOnceMessageTYPE
 const socketViewOnceExtractors = new WeakMap()
 const activeExtractors = new Set()
-const defaultExtractor = new ViewOnceExtractorClass({ ttl: VIEWONCE_TTL })
+
+// Adapter matching elaina-baileys ExtracViewOnceMessageTYPE store contract:
+// loadMessage(id, jid) and loadMessageById(id), returning hydrated proto.Message objects.
+const sqliteViewOnceStoreAdapter = {
+  async loadMessage(id, jid) {
+    if (!id) return null
+    const raw = (jid ? await store.loadMessage(jid, id) : undefined) || (await store.loadMessageById(id))
+    if (!raw) return null
+    const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(raw) : raw
+    return { key: { id, remoteJid: jid || '' }, message: hydrated }
+  },
+  async loadMessageById(id) {
+    if (!id) return null
+    const raw = await store.loadMessageById(id)
+    if (!raw) return null
+    const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(raw) : raw
+    return { key: { id }, message: hydrated }
+  }
+}
+
+const defaultExtractor = new ViewOnceExtractorClass({
+  ttl: VIEWONCE_TTL,
+  stores: [sqliteViewOnceStoreAdapter]
+})
 activeExtractors.add(defaultExtractor)
 
 export function getViewOnceExtractor(sock) {
   if (!sock || typeof sock !== 'object') return defaultExtractor
   let extractor = socketViewOnceExtractors.get(sock)
   if (!extractor) {
-    extractor = new ViewOnceExtractorClass({ ttl: VIEWONCE_TTL })
+    extractor = new ViewOnceExtractorClass({
+      ttl: VIEWONCE_TTL,
+      client: sock,
+      stores: [sqliteViewOnceStoreAdapter]
+    })
+    if (typeof extractor.bind === 'function') {
+      extractor.bind(sock)
+    }
     socketViewOnceExtractors.set(sock, extractor)
     activeExtractors.add(extractor)
   }
@@ -380,6 +428,14 @@ export async function fetchBuffer(url, options = {}) {
   return Buffer.from(arrayBuffer)
 }
 
+export async function safeFetch(url, options = {}) {
+  try {
+    return await fetch(url, options)
+  } catch {
+    return null
+  }
+}
+
 export function getSystemInfo() {
   const totalMem = os.totalmem()
   const freeMem = os.freemem()
@@ -413,10 +469,10 @@ export function getSystemInfo() {
 
 export function getTimeInfo() {
   const now = new Date()
-  const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+  const days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu']
   const months = [
-    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+    'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+    'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'
   ]
 
   const dayName = days[now.getDay()]
@@ -435,7 +491,7 @@ export function getTimeInfo() {
 
   return {
     dayName,
-    dateString: `${monthName} ${date}, ${year}`,
+    dateString: `${date} ${monthName} ${year}`,
     timeString: `${hours}:${minutes}:${seconds} UTC${offsetSign}${offsetHours}`
   }
 }
@@ -491,6 +547,73 @@ export async function hasAudioStream(mediaBuffer) {
     return false
   } finally {
     fs.rmSync(tmpFile, { force: true })
+  }
+}
+
+export async function probeVideoMetadata(videoBuffer) {
+  if (!Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
+    return {}
+  }
+
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpIn = path.join(os.tmpdir(), `vmeta_in_${uniqueId}.mp4`)
+  const tmpThumb = path.join(os.tmpdir(), `vmeta_th_${uniqueId}.jpg`)
+  fs.writeFileSync(tmpIn, videoBuffer)
+
+  try {
+    const { stderr } = await execFilePromise(FFMPEG_BIN, ['-i', tmpIn]).catch((e) => e)
+    const info = stderr || ''
+
+    let seconds
+    const durMatch = info.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i)
+    if (durMatch) {
+      seconds = Math.round(
+        parseInt(durMatch[1], 10) * 3600 +
+        parseInt(durMatch[2], 10) * 60 +
+        parseFloat(durMatch[3])
+      )
+    }
+
+    let width
+    let height
+    const videoLine = info.split('\n').find((line) => /Stream\s+#\d+:\d+.*:\s*Video:/i.test(line)) || ''
+    const dimMatch = videoLine.match(/,\s*(\d{2,5})x(\d{2,5})(?:\s|,|\[)/)
+    if (dimMatch) {
+      width = parseInt(dimMatch[1], 10)
+      height = parseInt(dimMatch[2], 10)
+    }
+
+    // Account for display rotation metadata (90/-90/270 degrees) on portrait mobile videos.
+    const rotMatch = info.match(/rotation\s+of\s+(-?\d+(?:\.\d+)?)\s+degrees/i) || info.match(/rotate\s*:\s*(-?\d+)/i)
+    if (rotMatch && width && height && Math.abs(Math.round(parseFloat(rotMatch[1]))) % 180 === 90) {
+      ;[width, height] = [height, width]
+    }
+
+    const hasAudio = /Stream\s+#\d+:\d+.*:\s*Audio:/i.test(info)
+
+    let jpegThumbnail
+    try {
+      await execFilePromise(FFMPEG_BIN, [
+        '-y', '-loglevel', 'error', '-ss', '00:00:00', '-i', tmpIn,
+        '-frames:v', '1', '-vf', 'scale=320:-2', '-q:v', '4', tmpThumb
+      ])
+      if (fs.existsSync(tmpThumb)) {
+        jpegThumbnail = fs.readFileSync(tmpThumb).toString('base64')
+      }
+    } catch {}
+
+    return {
+      ...(width ? { width } : {}),
+      ...(height ? { height } : {}),
+      ...(seconds ? { seconds } : {}),
+      hasAudio,
+      ...(jpegThumbnail ? { jpegThumbnail } : {})
+    }
+  } catch {
+    return {}
+  } finally {
+    fs.rmSync(tmpIn, { force: true })
+    fs.rmSync(tmpThumb, { force: true })
   }
 }
 
@@ -573,6 +696,77 @@ export async function convertBufferToPtt(audioBuffer) {
   }
 }
 
+export async function convertBufferToAudioStickerOpus(mediaBuffer) {
+  if (!Buffer.isBuffer(mediaBuffer) || mediaBuffer.length === 0) {
+    throw new Error('Audio buffer is empty or invalid.')
+  }
+
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpIn = path.join(os.tmpdir(), `sa_aud_in_${uniqueId}.bin`)
+  const tmpOut = path.join(os.tmpdir(), `sa_aud_out_${uniqueId}.ogg`)
+
+  fs.writeFileSync(tmpIn, mediaBuffer)
+
+  try {
+    await execFilePromise(FFMPEG_BIN, [
+      '-y',
+      '-i', tmpIn,
+      '-vn', '-sn', '-dn',
+      '-map_metadata', '-1',
+      '-c:a', 'libopus',
+      '-b:a', '64k',
+      '-ar', '48000',
+      '-ac', '1',
+      '-vbr', 'on',
+      '-application', 'audio',
+      '-avoid_negative_ts', 'make_zero',
+      tmpOut
+    ])
+
+    const buffer = fs.readFileSync(tmpOut)
+    const seconds = await getAudioDuration(tmpOut)
+    const waveform = await generateAudioWaveform(tmpOut, 32)
+
+    return { buffer, seconds, waveform }
+  } finally {
+    fs.rmSync(tmpIn, { force: true })
+    fs.rmSync(tmpOut, { force: true })
+  }
+}
+
+export async function convertBufferToMp3(mediaBuffer) {
+  if (!Buffer.isBuffer(mediaBuffer) || mediaBuffer.length === 0) {
+    throw new Error('Media buffer is empty or invalid.')
+  }
+
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpIn = path.join(os.tmpdir(), `mp3_in_${uniqueId}.bin`)
+  const tmpOut = path.join(os.tmpdir(), `mp3_out_${uniqueId}.mp3`)
+
+  fs.writeFileSync(tmpIn, mediaBuffer)
+
+  try {
+    await execFilePromise(FFMPEG_BIN, [
+      '-y',
+      '-i', tmpIn,
+      '-vn', '-sn', '-dn',
+      '-map_metadata', '-1',
+      '-c:a', 'libmp3lame',
+      '-b:a', '192k',
+      '-ar', '44100',
+      '-ac', '2',
+      tmpOut
+    ])
+
+    const buffer = fs.readFileSync(tmpOut)
+    const seconds = await getAudioDuration(tmpOut)
+    return { buffer, seconds }
+  } finally {
+    fs.rmSync(tmpIn, { force: true })
+    fs.rmSync(tmpOut, { force: true })
+  }
+}
+
 export async function convertToGifVideo(inputPath, outputPath) {
   try {
     if (fs.existsSync(outputPath)) {
@@ -587,43 +781,106 @@ export async function convertToGifVideo(inputPath, outputPath) {
   }
 }
 
+export async function prepareLivePhotoMedia(videoBuffer) {
+  if (!Buffer.isBuffer(videoBuffer) || videoBuffer.length === 0) {
+    throw new Error('Buffer video kosong atau tidak valid.')
+  }
+
+  const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+  const tmpIn = path.join(os.tmpdir(), `lv_in_${uniqueId}.mp4`)
+  const tmpOut = path.join(os.tmpdir(), `lv_out_${uniqueId}.mp4`)
+  const tmpThumb = path.join(os.tmpdir(), `lv_thm_${uniqueId}.jpg`)
+
+  try {
+    fs.writeFileSync(tmpIn, videoBuffer)
+
+    // Re-encode to HD H.264 30fps yuv420p with faststart for crisp WhatsApp Live Photo playback.
+    await execFilePromise(FFMPEG_BIN, [
+      '-y',
+      '-i', tmpIn,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '17',
+      '-pix_fmt', 'yuv420p',
+      '-r', '30',
+      '-movflags', '+faststart',
+      '-c:a', 'aac',
+      '-b:a', '192k',
+      tmpOut
+    ])
+
+    await execFilePromise(FFMPEG_BIN, [
+      '-y',
+      '-i', tmpOut,
+      '-vframes', '1',
+      '-q:v', '1',
+      tmpThumb
+    ])
+
+    return {
+      videoBuffer: fs.readFileSync(tmpOut),
+      thumbBuffer: fs.readFileSync(tmpThumb)
+    }
+  } finally {
+    fs.rmSync(tmpIn, { force: true })
+    fs.rmSync(tmpOut, { force: true })
+    fs.rmSync(tmpThumb, { force: true })
+  }
+}
+
+const VIEW_ONCE_MEDIA_KEYS = [
+  'imageMessage',
+  'videoMessage',
+  'audioMessage',
+  'extendedTextMessage',
+  'ptvMessage',
+  'documentMessage',
+  'stickerMessage'
+]
+
 export function detectViewOnce(rawMessage) {
   if (!rawMessage || typeof rawMessage !== 'object') return false
   if (rawMessage.key?.isViewOnce === true || rawMessage.isViewOnce === true) return true
 
-  const msg = rawMessage.message || rawMessage.msg || rawMessage
-  if (!msg || typeof msg !== 'object') return false
+  let cur = rawMessage.message || rawMessage.msg || rawMessage
+  if (!cur || typeof cur !== 'object') return false
 
-  if (msg.viewOnceMessage || msg.viewOnceMessageV2 || msg.viewOnceMessageV2Extension) return true
-  if (msg.ephemeralMessage?.message) return detectViewOnce(msg.ephemeralMessage.message)
-
-  const unwrapped = getMessageContent(msg)
-  const checkKeys = [
-    'imageMessage',
-    'videoMessage',
-    'audioMessage',
-    'extendedTextMessage',
-    'ptvMessage',
-    'documentMessage',
-    'stickerMessage'
-  ]
-  if (checkKeys.some((k) => unwrapped?.[k]?.viewOnce === true || unwrapped?.[k]?.viewOnce === 1)) {
-    return true
+  // Fast structural traversal across all view-once and container wrappers (zero JSON.stringify overhead).
+  for (let depth = 0; depth < 10 && cur && typeof cur === 'object'; depth++) {
+    if (cur.viewOnceMessage || cur.viewOnceMessageV2 || cur.viewOnceMessageV2Extension) {
+      return true
+    }
+    if (cur.ephemeralMessage?.message) {
+      cur = cur.ephemeralMessage.message
+      continue
+    }
+    if (cur.documentWithCaptionMessage?.message) {
+      cur = cur.documentWithCaptionMessage.message
+      continue
+    }
+    if (cur.associatedChildMessage?.message) {
+      cur = cur.associatedChildMessage.message
+      continue
+    }
+    if (cur.deviceSentMessage?.message) {
+      cur = cur.deviceSentMessage.message
+      continue
+    }
+    if (cur.editedMessage?.message) {
+      cur = cur.editedMessage.message
+      continue
+    }
+    break
   }
 
-  try {
-    const str = JSON.stringify(msg)
-    return (
-      str.includes('"viewOnceMessage"') ||
-      str.includes('"viewOnceMessageV2"') ||
-      str.includes('"viewOnceMessageV2Extension"') ||
-      str.includes('"viewOnce":true') ||
-      str.includes('"viewOnce":1') ||
-      str.includes('"isViewOnce":true')
-    )
-  } catch {
-    return false
+  for (let i = 0; i < VIEW_ONCE_MEDIA_KEYS.length; i++) {
+    const node = cur[VIEW_ONCE_MEDIA_KEYS[i]]
+    if (node && (node.viewOnce === true || node.viewOnce === 1)) {
+      return true
+    }
   }
+
+  return false
 }
 
 export function getMessageContent(rawMessage) {
@@ -687,6 +944,7 @@ export function smsg(sock, m) {
     ''
 
   const context = m.msg?.extendedTextMessage?.contextInfo || m.msg?.[m.type]?.contextInfo
+  m.mentionedJid = Array.isArray(context?.mentionedJid) ? context.mentionedJid : []
   if (context && context.quotedMessage) {
     const quotedRaw = getMessageContent(context.quotedMessage) || {}
     const quotedType = getContentType(quotedRaw) || Object.keys(quotedRaw || {})[0]
@@ -694,17 +952,20 @@ export function smsg(sock, m) {
       detectViewOnce(context.quotedMessage) ||
       Boolean(context.stanzaId && getViewOnceCache(context.stanzaId, sock, m.chat))
 
+    const quotedKeyObj = {
+      remoteJid: m.chat,
+      fromMe: jidNormalizedUser(context.participant) === botJid,
+      id: context.stanzaId,
+      participant: context.participant
+    }
+
     m.quoted = {
-      key: {
-        remoteJid: m.chat,
-        fromMe: jidNormalizedUser(context.participant) === botJid,
-        id: context.stanzaId,
-        participant: context.participant
-      },
+      key: quotedKeyObj,
       chat: m.chat,
       sender: jidNormalizedUser(context.participant),
       senderNumber: context.participant ? context.participant.replace(/[^0-9]/g, '') : '',
       msg: quotedRaw,
+      fakeObj: { key: quotedKeyObj, message: context.quotedMessage },
       type: quotedType,
       isViewOnce: quotedIsViewOnce,
       text:
@@ -742,6 +1003,7 @@ export function smsg(sock, m) {
 export default {
   smsg,
   getConfig,
+  invalidateConfigCache,
   detectViewOnce,
   getMessageContent,
   getSystemInfo,
@@ -751,11 +1013,16 @@ export default {
   convertToOpus,
   getAudioDuration,
   hasAudioStream,
+  probeVideoMetadata,
   generateAudioWaveform,
   convertBufferToPtt,
+  convertBufferToAudioStickerOpus,
+  convertBufferToMp3,
   convertToGifVideo,
+  prepareLivePhotoMedia,
   downloadMedia,
   fetchBuffer,
+  safeFetch,
   getViewOnceExtractor,
   cacheViewOnceMessage,
   extractViewOnceMessage,

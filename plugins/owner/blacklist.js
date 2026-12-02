@@ -1,15 +1,20 @@
 import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 import store from '../../utils/store.js'
+import { getConfig } from '../../utils/myfunction.js'
+
+const DURATION_REGEX = /^(\d+)([smhd])$/i
+const PERMANENT_KEYWORDS = ['0', 'perm', 'permanent', 'permanen']
 
 function parseDuration(str) {
   if (!str) return 0
   const clean = str.trim().toLowerCase()
-  if (clean === '0' || clean === 'perm' || clean === 'permanent') return 0
+  if (PERMANENT_KEYWORDS.includes(clean)) return 0
 
-  const match = clean.match(/^(\d+)([smhd])$/)
+  const match = clean.match(DURATION_REGEX)
   if (!match) return null
 
   const val = parseInt(match[1], 10)
+  if (val <= 0) return null
   const unit = match[2]
 
   switch (unit) {
@@ -21,28 +26,38 @@ function parseDuration(str) {
   }
 }
 
+function isDurationToken(str) {
+  if (!str) return false
+  const clean = str.trim().toLowerCase()
+  return PERMANENT_KEYWORDS.includes(clean) || DURATION_REGEX.test(clean)
+}
+
 function formatDuration(ms) {
-  if (ms <= 0) return 'Permanent'
+  if (ms <= 0) return 'Permanen'
   const seconds = Math.floor((ms / 1000) % 60)
   const minutes = Math.floor((ms / (1000 * 60)) % 60)
   const hours = Math.floor((ms / (1000 * 60 * 60)) % 24)
   const days = Math.floor(ms / (1000 * 60 * 60 * 24))
 
   const parts = []
-  if (days > 0) parts.push(`${days}d`)
-  if (hours > 0) parts.push(`${hours}h`)
-  if (minutes > 0) parts.push(`${minutes}m`)
-  if (seconds > 0) parts.push(`${seconds}s`)
-  return parts.join(' ') || '0s'
+  if (days > 0) parts.push(`${days} hari`)
+  if (hours > 0) parts.push(`${hours} jam`)
+  if (minutes > 0) parts.push(`${minutes} menit`)
+  if (seconds > 0) parts.push(`${seconds} detik`)
+  return parts.join(' ') || '0 detik'
 }
 
-const handler = async (m, { args, text, usedPrefix, command }) => {
+const handler = async (m, { args, usedPrefix, command }) => {
   let targetJid = null
   let type = 'user'
   let durationArg = null
   let reasonArg = ''
 
-  // 1. Resolve target JID & duration argument
+  const firstArg = (args[0] || '').trim()
+  const numericOnly = firstArg.replace(/[^0-9]/g, '')
+  const looksLikePhone = /^[+\d][\d\s-]{5,18}$/.test(firstArg) && numericOnly.length >= 6 && numericOnly.length <= 16
+
+  // 1. Resolve target JID secara aman tanpa fallback yang keliru.
   if (m.quoted) {
     targetJid = m.quoted.sender
     durationArg = args[0]
@@ -51,73 +66,100 @@ const handler = async (m, { args, text, usedPrefix, command }) => {
     targetJid = m.mentionedJid[0]
     durationArg = args[1]
     reasonArg = args.slice(2).join(' ')
-  } else if (args[0] && /^[0-9]{6,16}$/.test(args[0].replace(/[^0-9]/g, ''))) {
-    targetJid = args[0].replace(/[^0-9]/g, '') + '@s.whatsapp.net'
-    durationArg = args[1]
-    reasonArg = args.slice(2).join(' ')
-  } else if (args[0] && args[0].endsWith('@g.us')) {
-    targetJid = args[0]
+  } else if (firstArg && firstArg.endsWith('@g.us')) {
+    targetJid = firstArg
     type = 'chat'
     durationArg = args[1]
     reasonArg = args.slice(2).join(' ')
-  } else if (m.isGroup) {
+  } else if (firstArg && looksLikePhone && !isDurationToken(firstArg)) {
+    targetJid = `${numericOnly}@s.whatsapp.net`
+    durationArg = args[1]
+    reasonArg = args.slice(2).join(' ')
+  } else if (m.isGroup && (!firstArg || isDurationToken(firstArg))) {
     targetJid = m.chat
     type = 'chat'
     durationArg = args[0]
     reasonArg = args.slice(1).join(' ')
   }
 
-  // 2. GUARD — contextual explanation when target cannot be resolved.
+  // 2. GUARD — tampilkan panduan jika target tidak ditemukan atau argumen pertama tidak valid.
   if (!targetJid) {
+    if (firstArg) {
+      return await m.reply(
+        `*Target Blacklist Tidak Valid*\n\n` +
+        `Argumen \`${firstArg}\` bukan nomor telepon, mention, JID grup, atau format durasi yang valid.\n\n` +
+        `*Format:*\n` +
+        `\`${usedPrefix}${command} [target] [durasi] [alasan]\`\n\n` +
+        `*Contoh:*\n` +
+        `- \`${usedPrefix}${command} 628123456789 1d spam\`\n` +
+        `- \`${usedPrefix}${command} @user 2h\`\n` +
+        `- \`${usedPrefix}${command} 30m spam\` (di dalam grup)`
+      )
+    }
+
     return await m.reply(
-      `*Blacklist Management*\n\n` +
-      `Add a user or group chat to the blacklist.\n\n` +
-      `*Target Methods:*\n` +
-      `- Reply to user's message\n` +
-      `- Tag user (@mention)\n` +
-      `- Type phone number (e.g. 628123456789)\n` +
-      `- Type group JID or execute command inside a group\n\n` +
-      `Format: ${usedPrefix}${command} [target] [duration] [reason]\n` +
-      `Duration Units: s (seconds), m (minutes), h (hours), d (days). Omit for Permanent.\n\n` +
-      `Examples:\n` +
-      `${usedPrefix}${command} (inside group ➔ Permanent group blacklist)\n` +
-      `${usedPrefix}${command} 30m spamming (inside group ➔ 30-min group blacklist)\n` +
-      `${usedPrefix}${command} 628123456789 1d spamming\n` +
-      `${usedPrefix}${command} @user 2h`
+      `*Manajemen Blacklist*\n\n` +
+      `Tambahkan pengguna atau grup ke daftar hitam agar tidak dapat menggunakan bot.\n\n` +
+      `*Metode Target:*\n` +
+      `- Balas pesan pengguna\n` +
+      `- Mention pengguna (\`@user\`)\n` +
+      `- Nomor telepon (mis. \`628123456789\`)\n` +
+      `- JID grup (\`...@g.us\`) atau jalankan langsung di dalam grup\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} [target] [durasi] [alasan]\`\n\n` +
+      `*Satuan Durasi:*\n` +
+      `- \`s\` (detik), \`m\` (menit), \`h\` (jam), \`d\` (hari), atau \`0\`/\`permanen\`\n\n` +
+      `*Contoh:*\n` +
+      `- \`${usedPrefix}${command}\` (blacklist permanen grup saat ini)\n` +
+      `- \`${usedPrefix}${command} 30m spam\` (blacklist grup \`30 menit\`)\n` +
+      `- \`${usedPrefix}${command} 628123456789 1d spam\``
     )
   }
 
+  // 3. VALIDATE — cegah blacklist pemilik/bot dan pastikan format durasi benar.
   const normalizedTarget = jidNormalizedUser(targetJid)
-  const parsedMs = parseDuration(durationArg)
+  const targetNumber = normalizedTarget.replace(/[^0-9]/g, '')
+  const config = getConfig()
+  const ownerNumbers = Array.isArray(config.ownerNumbers) ? config.ownerNumbers : []
 
+  if (type === 'user' && (normalizedTarget === m.botJid || ownerNumbers.includes(targetNumber))) {
+    return await m.reply(
+      `*Target Tidak Diizinkan*\n\n` +
+      `Pemilik bot atau akun bot sendiri (\`${normalizedTarget}\`) tidak dapat dimasukkan ke daftar hitam.`
+    )
+  }
+
+  const parsedMs = parseDuration(durationArg)
   if (parsedMs === null) {
     return await m.reply(
-      `*Invalid Duration Format*\n\n` +
-      `Supported units: s (seconds), m (minutes), h (hours), d (days), or 0/perm for Permanent.\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} 30m spamming`
+      `*Format Durasi Tidak Valid*\n\n` +
+      `Durasi \`${durationArg}\` tidak dikenali.\n` +
+      `Satuan yang didukung : \`s\` (detik), \`m\` (menit), \`h\` (jam), \`d\` (hari), atau \`0\`/\`permanen\`.\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} 30m spam\``
     )
   }
 
-  const reason = reasonArg || 'No reason specified'
+  const reason = reasonArg.trim() || 'Tidak ada alasan'
 
-  // 3. WORK — save blacklist to SQLite database.
+  // 4. WORK — simpan entri blacklist ke database SQLite.
   store.addBlacklist(normalizedTarget, type, reason, parsedMs)
 
-  const durationText = parsedMs > 0 ? formatDuration(parsedMs) : 'Permanent'
+  const durationText = parsedMs > 0 ? formatDuration(parsedMs) : 'Permanen'
+  const typeLabel = type === 'chat' ? 'Grup' : 'Pengguna'
 
-  // 4. DELIVER — return send call.
+  // 5. DELIVER — kirim ringkasan blacklist yang berhasil ditambahkan.
   return await m.reply(
-    `*Blacklist Added Successfully*\n\n` +
-    `Blacklist Details:\n` +
-    `- Target   : ${normalizedTarget}\n` +
-    `- Type     : ${type.toUpperCase()}\n` +
-    `- Duration : ${durationText}\n` +
-    `- Reason   : ${reason}`
+    `*Blacklist Berhasil Ditambahkan*\n\n` +
+    `*Detail:*\n` +
+    `- Target : \`${normalizedTarget}\`\n` +
+    `- Tipe : \`${typeLabel}\`\n` +
+    `- Durasi : \`${durationText}\`\n` +
+    `- Alasan : ${reason}`
   )
 }
 
-handler.help = ['blacklist [target] [duration] [reason]']
+handler.help = ['blacklist [target] [durasi] [alasan]']
 handler.tags = ['owner']
 handler.command = ['blacklist', 'ban', 'blockchat']
 handler.owner = true

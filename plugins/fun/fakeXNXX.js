@@ -112,41 +112,85 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
 }
 
 const handler = async (m, { conn, text, usedPrefix, command }) => {
-  // 1. GUARD — contextual explanation when input or pipe delimiter is missing.
-  if (!text || !text.includes('|')) {
+  const cleanText = (text || '').trim()
+
+  // 1. GUARD — tampilkan panduan saat input kosong atau tanpa pemisah "|".
+  if (!cleanText) {
     return await m.reply(
-      `*Fake XNXX Sticker*\n\n` +
-      `Format: ${usedPrefix}${command} name|quote|likes|dislikes\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} agas|sample quote|99|0\n\n` +
-      `Note: likes & dislikes are optional (default 0)`
+      `*Stiker Komentar Fake XNXX*\n\n` +
+      `Buat stiker kartu komentar palsu bergaya XNXX.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} nama|komentar|suka|tidak_suka\`\n\n` +
+      `*Ketentuan:*\n` +
+      `- \`nama\` maksimal \`30\` karakter (wajib)\n` +
+      `- \`komentar\` maksimal \`160\` karakter (wajib)\n` +
+      `- \`suka\` dan \`tidak_suka\` opsional berupa angka bulat (default \`0\`)\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} Budi|contoh komentar|99|0\``
     )
   }
 
-  // 2. VALIDATE — contextual explanation when mandatory parameters are empty.
-  const [name, quote, likes, dislikes] = text.split('|').map((v) => v.trim())
+  if (!cleanText.includes('|')) {
+    return await m.reply(
+      `*Format Tidak Valid*\n\n` +
+      `Gunakan tanda pemisah \`|\` antara nama dan komentar.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} nama|komentar|suka|tidak_suka\`\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} Budi|contoh komentar|99|0\``
+    )
+  }
+
+  // 2. VALIDATE — periksa field wajib, panjang teks, dan format angka.
+  const [name = '', quote = '', likesRaw = '', dislikesRaw = ''] = cleanText.split('|').map((v) => v.trim())
 
   if (!name || !quote) {
     return await m.reply(
-      `*Invalid Format*\n\n` +
-      `Both name and quote are required.\n\n` +
-      `Format: ${usedPrefix}${command} name|quote|likes|dislikes\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} agas|sample quote|99|0`
+      `*Parameter Wajib Kosong*\n\n` +
+      `Parameter \`nama\` dan \`komentar\` wajib diisi.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} nama|komentar|suka|tidak_suka\`\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} Budi|contoh komentar|99|0\``
     )
   }
 
-  // 3. WORK — render locally with @napi-rs/canvas and convert to WebP sticker. No try/catch.
-  const safeLikes = parseInt(likes, 10) || 0
-  const safeDislikes = parseInt(dislikes, 10) || 0
+  if (name.length > 30) {
+    return await m.reply(
+      `*Nama Terlalu Panjang*\n\n` +
+      `Panjang nama maksimal \`30\` karakter.\n` +
+      `- Input kamu : \`${name.length}\` karakter`
+    )
+  }
+
+  if (quote.length > 160) {
+    return await m.reply(
+      `*Komentar Terlalu Panjang*\n\n` +
+      `Panjang komentar maksimal \`160\` karakter.\n` +
+      `- Input kamu : \`${quote.length}\` karakter`
+    )
+  }
+
+  if ((likesRaw && !/^\d+$/.test(likesRaw)) || (dislikesRaw && !/^\d+$/.test(dislikesRaw))) {
+    return await m.reply(
+      `*Angka Tidak Valid*\n\n` +
+      `Parameter \`suka\` dan \`tidak_suka\` harus berupa angka bulat non-negatif.\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} ${name}|${quote}|99|0\``
+    )
+  }
+
+  // 3. WORK — render kartu komentar lokal dan konversi ke stiker WebP.
+  const safeLikes = likesRaw ? parseInt(likesRaw, 10) : 0
+  const safeDislikes = dislikesRaw ? parseInt(dislikesRaw, 10) : 0
   const imageBuffer = renderCommentCard({ name, quote, likes: safeLikes, dislikes: safeDislikes })
   const stickerBuffer = await createSticker(imageBuffer)
 
-  // 4. DELIVER — return the send call.
+  // 4. DELIVER — kirim stiker hasil konversi.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 
-handler.help = ['fakexnxx name|quote|likes|dislikes']
+handler.help = ['fakexnxx <nama>|<komentar>|[suka]|[tidak_suka]']
 handler.tags = ['fun']
 handler.command = ['fakexnxx']
 

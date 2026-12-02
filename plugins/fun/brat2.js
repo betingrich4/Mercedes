@@ -429,37 +429,41 @@ async function generateBratVideoBuffer({ text = '', theme = 'white', blur = 0, h
 }
 
 const handler = async (m, { conn, text, usedPrefix, command }) => {
-  // 1. GUARD — contextual explanation when text input is missing.
-  if (!text) {
+  const cleanText = (text || '').trim()
+
+  // 1. GUARD — tampilkan panduan saat teks kosong.
+  if (!cleanText) {
     return await m.reply(
-      `*Animated Brat Sticker*\n\n` +
-      `Generate an animated Brat sticker directly on the server without external APIs.\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} BIG MONEY NEVER COMES CLEAN 💸💸`
+      `*Stiker Brat Animasi*\n\n` +
+      `Buat stiker teks bergaya Brat beranimasi secara lokal.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} <teks>\`\n\n` +
+      `*Ketentuan:*\n` +
+      `- Panjang maksimal : \`80\` karakter\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} uang besar tidak datang bersih\``
     )
   }
 
-  // 2. VALIDATE — contextual explanation when input text is too long.
-  if (text.length > 80) {
+  // 2. VALIDATE — tolak teks yang melebihi batas karakter.
+  if (cleanText.length > 80) {
     return await m.reply(
-      `*Input Too Long*\n\n` +
-      `The text must not exceed 80 characters.\n` +
-      `Your input contains ${text.length} characters.`
+      `*Teks Terlalu Panjang*\n\n` +
+      `Panjang teks maksimal \`80\` karakter.\n` +
+      `- Input kamu : \`${cleanText.length}\` karakter\n` +
+      `- Kelebihan : \`${cleanText.length - 80}\` karakter`
     )
   }
 
-  // 3. WORK — no try/catch. Let failures throw to executePlugin.
-  const videoBuffer = await generateBratVideoBuffer({ text: text.trim() })
-  const stickerBuffer = await createSticker(videoBuffer, {
-    packname: 'habNoir',
-    author: m.pushName || 'habNoir'
-  })
+  // 3. WORK — render video animasi lokal dan konversi ke stiker WebP.
+  const videoBuffer = await generateBratVideoBuffer({ text: cleanText })
+  const stickerBuffer = await createSticker(videoBuffer, { isVideo: true })
 
-  // 5. DELIVER — return the send call.
+  // 4. DELIVER — kirim stiker animasi.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 
-handler.help = ['brat2 <text>']
+handler.help = ['brat2 <teks>']
 handler.tags = ['fun']
 handler.command = ['brat2', 'abrat', 'animbrat']
 

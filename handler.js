@@ -8,9 +8,64 @@ const BOT_START_TIME = Date.now()
 let LAST_CONNECTED_AT = BOT_START_TIME
 const STALE_MESSAGE_MAX_AGE_MS = 20 * 1000
 const CLOCK_SKEW_TOLERANCE_MS = 2 * 1000
+const GROUP_CACHE_TTL_MS = 5 * 60 * 1000
 
 export function markSocketConnected() {
   LAST_CONNECTED_AT = Date.now()
+}
+
+// ─── O(1) COMMAND LOOKUP INDEX (AUTO-REBUILT ON HOT RELOAD) ───────────────────
+let indexedPluginsRef = null
+let indexedPluginsSize = -1
+let commandIndexDirty = true
+let stringCommandMap = new Map()
+let regexCommandList = []
+
+export function invalidateCommandIndex() {
+  commandIndexDirty = true
+}
+
+function buildCommandIndex(plugins) {
+  const nextStringMap = new Map()
+  const nextRegexList = []
+
+  for (const module of plugins.values()) {
+    const fn = module.default || module
+    const cmd = fn.command || module.command
+    if (!cmd) continue
+
+    const entries = Array.isArray(cmd) ? cmd : [cmd]
+    for (const entry of entries) {
+      if (typeof entry === 'string') {
+        const key = entry.toLowerCase()
+        if (!nextStringMap.has(key)) nextStringMap.set(key, fn)
+      } else if (entry instanceof RegExp) {
+        nextRegexList.push({ pattern: entry, fn })
+      }
+    }
+  }
+
+  stringCommandMap = nextStringMap
+  regexCommandList = nextRegexList
+  indexedPluginsRef = plugins
+  indexedPluginsSize = plugins.size
+  commandIndexDirty = false
+}
+
+function resolveCommandPlugin(plugins, command) {
+  if (commandIndexDirty || indexedPluginsRef !== plugins || indexedPluginsSize !== plugins.size) {
+    buildCommandIndex(plugins)
+  }
+
+  const direct = stringCommandMap.get(command)
+  if (direct) return direct
+
+  for (let i = 0; i < regexCommandList.length; i++) {
+    if (regexCommandList[i].pattern.test(command)) {
+      return regexCommandList[i].fn
+    }
+  }
+  return null
 }
 
 // Safely extract millisecond timestamp from number, string, bigint, or protobuf Long ({ low, high }).
@@ -35,9 +90,6 @@ function extractTimestampMs(rawTs) {
 }
 
 // ─── CACHE VIEW-ONCE MESSAGES ON ARRIVAL (ExtracViewOnceMessageTYPE) ──────────
-// Uses per-socket ExtracViewOnceMessageTYPE + SQLite write-through so all view-once
-// types (text, image, video, audio, ptv, document, sticker) remain extractable even
-// after being opened or across restarts.
 async function cacheIncomingViewOnce(sock, rawM, m) {
   try {
     await cacheViewOnceMessage(sock, {
@@ -50,7 +102,52 @@ async function cacheIncomingViewOnce(sock, rawM, m) {
   }
 }
 
+// ─── IN-FLIGHT DEDUPLICATED GROUP METADATA CACHE (RAM + SQLITE SYNC) ─────────
 const groupCache = new Map()
+const groupInFlight = new Map()
+
+function getCachedGroupOnly(chat) {
+  const cached = groupCache.get(chat)
+  if (cached && Date.now() - cached.timestamp < GROUP_CACHE_TTL_MS) {
+    return cached.data
+  }
+  const fromDb = store.getGroupMetadata(chat)
+  if (fromDb) {
+    groupCache.set(chat, { data: fromDb, timestamp: Date.now() })
+    return fromDb
+  }
+  return null
+}
+
+async function resolveGroupMetadata(sock, chat) {
+  const cached = groupCache.get(chat)
+  if (cached && Date.now() - cached.timestamp < GROUP_CACHE_TTL_MS) {
+    return cached.data
+  }
+
+  // Deduplicate simultaneous network IQ calls for the same group.
+  if (groupInFlight.has(chat)) {
+    return await groupInFlight.get(chat)
+  }
+
+  const fetchPromise = (async () => {
+    try {
+      const data = await sock.groupMetadata(chat)
+      if (data) {
+        groupCache.set(chat, { data, timestamp: Date.now() })
+        store.saveGroupMetadata(chat, data)
+      }
+      return data
+    } catch {
+      return store.getGroupMetadata(chat)
+    } finally {
+      groupInFlight.delete(chat)
+    }
+  })()
+
+  groupInFlight.set(chat, fetchPromise)
+  return await fetchPromise
+}
 
 export async function handleMessages(sock, rawM, plugins) {
   if (!rawM.message && !rawM.key?.isViewOnce) return
@@ -58,19 +155,17 @@ export async function handleMessages(sock, rawM, plugins) {
   const chat = rawM.key.remoteJid || ''
   if (chat === 'status@broadcast') return
 
-  // ─── MESSAGE DEDUPLICATION & TIMESTAMP AGE GUARD ───────────────────────────
   const msgId = rawM.key?.id
-  if (msgId && store.isMessageProcessed(chat, msgId)) return
-  if (msgId) store.markMessageProcessed(chat, msgId)
+  // Ultra-fast RAM dedup check first (zero SQLite I/O for duplicate notifications).
+  if (msgId && store.isMessageProcessed(chat, msgId, false)) return
 
   const m = smsg(sock, rawM)
   const config = getConfig()
 
-  // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD) ──────────────────────────────────
-  // Must run before the offline-sync timestamp guard below, otherwise view-once
-  // media delivered while the server was down is discarded and never cached.
+  // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD, NON-BLOCKING) ────────────────────
   if (m.isViewOnce) {
-    await cacheIncomingViewOnce(sock, rawM, m)
+    if (msgId) store.markMessageProcessed(chat, msgId, true)
+    void cacheIncomingViewOnce(sock, rawM, m)
   }
 
   const msgTimestamp = extractTimestampMs(rawM.messageTimestamp)
@@ -78,81 +173,83 @@ export async function handleMessages(sock, rawM, plugins) {
 
   const now = Date.now()
   const readyCutoff = Math.max(BOT_START_TIME, LAST_CONNECTED_AT) - CLOCK_SKEW_TOLERANCE_MS
-  // Ignore messages sent prior to bot startup or latest reconnect (offline backlog / lag replay)
   if (msgTimestamp < readyCutoff) return
-  // Ignore buffered messages delayed by more than 20 seconds due to unstable network
   if (now - msgTimestamp > STALE_MESSAGE_MAX_AGE_MS) return
 
+  // ─── FAST-PATH PREFIX CHECK BEFORE NETWORK / SQLITE WORK ───────────────────
+  const activePrefixes = config.prefix?.multi
+    ? (Array.isArray(config.prefix?.list) && config.prefix.list.length > 0 ? config.prefix.list : ['!'])
+    : [config.prefix?.single || '!']
+
+  const trimmedBody = (m.body || '').trim()
+  let matchedPrefix = null
+  if (trimmedBody.length > 0) {
+    for (let i = 0; i < activePrefixes.length; i++) {
+      if (trimmedBody.startsWith(activePrefixes[i])) {
+        matchedPrefix = activePrefixes[i]
+        break
+      }
+    }
+  }
+
+  // Non-command messages exit immediately with zero SQLite disk writes & zero groupMetadata IQ!
+  if (!matchedPrefix) {
+    if (msgId) store.markMessageProcessed(chat, msgId, false)
+    const cachedGroup = m.isGroup ? getCachedGroupOnly(chat) : null
+    logger.message(rawM, sock, cachedGroup)
+    return
+  }
+
+  const parts = trimmedBody.slice(matchedPrefix.length).trim().split(/ +/)
+  const command = (parts.shift() || '').toLowerCase()
+  if (!command) return
+
+  // O(1) command lookup
+  const matchedPlugin = resolveCommandPlugin(plugins, command)
+  if (!matchedPlugin) {
+    if (msgId) store.markMessageProcessed(chat, msgId, false)
+    const cachedGroup = m.isGroup ? getCachedGroupOnly(chat) : null
+    logger.message(rawM, sock, cachedGroup)
+    return
+  }
+
+  // Persistent SQLite dedup ONLY for matched commands (prevents restart/lag replay with 95% fewer disk writes).
+  if (msgId) {
+    if (store.isMessageProcessed(chat, msgId, true)) return
+    store.markMessageProcessed(chat, msgId, true)
+  }
+
+  const args = parts
+  const text = args.join(' ')
+
+  // Lazy groupMetadata resolution (only when command actually needs admin/group checks or in groups)
   let groupMetadata = null
   let isAdmin = false
   let isBotAdmin = false
 
   if (m.isGroup) {
-    const cached = groupCache.get(chat)
-    if (cached && Date.now() - cached.timestamp < 300000) {
-      groupMetadata = cached.data
-    } else {
-      try {
-        groupMetadata = await sock.groupMetadata(chat)
-        groupCache.set(chat, { data: groupMetadata, timestamp: Date.now() })
-      } catch {
-        groupMetadata = null
-      }
-    }
+    const needsFreshMeta = Boolean(matchedPlugin.admin || matchedPlugin.botAdmin)
+    groupMetadata = needsFreshMeta
+      ? await resolveGroupMetadata(sock, chat)
+      : (getCachedGroupOnly(chat) || await resolveGroupMetadata(sock, chat))
 
     if (groupMetadata) {
       const participants = groupMetadata.participants || []
-      const groupAdmins = participants
-        .filter((p) => p.admin === 'admin' || p.admin === 'superadmin')
-        .map((p) => jidNormalizedUser(p.id))
-
       const normalizedSender = jidNormalizedUser(m.sender)
-      isAdmin = groupAdmins.includes(normalizedSender)
-      isBotAdmin = groupAdmins.includes(m.botJid)
+      for (let i = 0; i < participants.length; i++) {
+        const p = participants[i]
+        if (p.admin === 'admin' || p.admin === 'superadmin') {
+          const normId = jidNormalizedUser(p.id)
+          if (normId === normalizedSender) isAdmin = true
+          if (normId === m.botJid) isBotAdmin = true
+        }
+      }
     }
   }
 
   m.isAdmin = isAdmin
   m.isBotAdmin = isBotAdmin
   m.groupMetadata = groupMetadata
-
-  logger.message(rawM, sock, groupMetadata)
-
-  const activePrefixes = config.prefix?.multi
-    ? (Array.isArray(config.prefix?.list) && config.prefix.list.length > 0 ? config.prefix.list : ['!'])
-    : [config.prefix?.single || '!']
-
-  const trimmedBody = (m.body || '').trim()
-  const matchedPrefix = activePrefixes.find((p) => trimmedBody.startsWith(p))
-  if (!matchedPrefix) return
-
-  const args = trimmedBody.slice(matchedPrefix.length).trim().split(/ +/)
-  const command = args.shift().toLowerCase()
-  const text = args.join(' ')
-
-  let matchedPlugin = null
-  for (const module of plugins.values()) {
-    const fn = module.default || module
-    const cmd = fn.command || module.command
-    if (!cmd) continue
-
-    let isMatch = false
-    if (Array.isArray(cmd)) {
-      isMatch = cmd.some((c) => (c instanceof RegExp ? c.test(command) : c?.toLowerCase() === command))
-    } else if (typeof cmd === 'string') {
-      isMatch = cmd.toLowerCase() === command
-    } else if (cmd instanceof RegExp) {
-      isMatch = cmd.test(command)
-    }
-
-    if (isMatch) {
-      matchedPlugin = fn
-      break
-    }
-  }
-
-  if (!matchedPlugin) return
-
   m.isCommand = true
   m.commandName = command
   m.usedPrefix = matchedPrefix
@@ -172,23 +269,22 @@ export async function handleMessages(sock, rawM, plugins) {
     const registeredUser = store.getUser(m.sender)
     if (!registeredUser || !registeredUser.registeredAt) {
       const lastWarned = store.getUserWarnedTime(m.sender)
-      const now = Date.now()
       const ONE_DAY = 24 * 60 * 60 * 1000
 
       if (lastWarned && now - Number(lastWarned) < ONE_DAY) {
-        // Ignores user silently for 24 hours if already warned today
         return
       }
 
-      // Record warning timestamp for today
       store.setUserWarnedTime(m.sender, now)
 
       const warningText =
-        `*Registration Required*\n\n` +
-        `You are not registered in habNoir system.\n` +
-        `Please register in private chat to access bot commands.\n\n` +
-        `Example in Private Chat:\n` +
-        `${matchedPrefix}register name.age`
+        `*Registrasi Diperlukan*\n\n` +
+        `Akun kamu belum terdaftar di sistem ${config.botName || 'Marimo'}.\n` +
+        `Daftar melalui chat pribadi untuk mengakses perintah bot.\n\n` +
+        `*Format:*\n` +
+        `\`${matchedPrefix}register nama.umur\`\n\n` +
+        `*Contoh:*\n` +
+        `\`${matchedPrefix}register Budi.20\``
 
       if (m.isGroup) {
         await sock.sendMessage(m.sender, { text: warningText }).catch(() => {})
@@ -209,19 +305,34 @@ export async function handleMessages(sock, rawM, plugins) {
   const permMsgs = config.messages?.permission || {}
 
   if (matchedPlugin.owner && !m.isOwner) {
-    return await m.reply(permMsgs.owner || '[!] Access Denied: This command is reserved for the bot owner.')
+    return await m.reply(
+      permMsgs.owner ||
+      `*Akses Ditolak*\n\nPerintah ini hanya dapat digunakan oleh pemilik bot.`
+    )
   }
   if (matchedPlugin.group && !m.isGroup) {
-    return await m.reply(permMsgs.group || '[!] Invalid Context: This command can only be used inside a group.')
+    return await m.reply(
+      permMsgs.group ||
+      `*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di dalam grup.`
+    )
   }
   if (matchedPlugin.private && !m.isPrivate) {
-    return await m.reply(permMsgs.private || '[!] Invalid Context: This command can only be used in private chat.')
+    return await m.reply(
+      permMsgs.private ||
+      `*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di chat pribadi.`
+    )
   }
   if (matchedPlugin.admin && !m.isAdmin) {
-    return await m.reply(permMsgs.admin || '[!] Permission Required: You must be an administrator in this group.')
+    return await m.reply(
+      permMsgs.admin ||
+      `*Izin Diperlukan*\n\nPerintah ini hanya dapat digunakan oleh admin grup.`
+    )
   }
   if (matchedPlugin.botAdmin && !m.isBotAdmin) {
-    return await m.reply(permMsgs.botAdmin || '[!] Bot Permission Required: habNoir must be promoted to admin.')
+    return await m.reply(
+      permMsgs.botAdmin ||
+      `*Izin Bot Diperlukan*\n\nJadikan bot sebagai admin grup terlebih dahulu untuk menjalankan perintah ini.`
+    )
   }
 
   await executePlugin(matchedPlugin, m, {
@@ -237,5 +348,6 @@ export async function handleMessages(sock, rawM, plugins) {
 
 export default {
   handleMessages,
-  markSocketConnected
+  markSocketConnected,
+  invalidateCommandIndex
 }

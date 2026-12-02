@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,6 +14,9 @@ const db = new Database(dbPath)
 db.pragma('journal_mode = WAL')
 db.pragma('synchronous = NORMAL')
 db.pragma('busy_timeout = 5000')
+db.pragma('temp_store = MEMORY')
+db.pragma('cache_size = -32000')
+db.pragma('mmap_size = 134217728')
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS messages (
@@ -24,6 +28,7 @@ db.exec(`
     data BLOB NOT NULL
   );
 
+  CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id);
   CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat);
   CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
@@ -193,6 +198,22 @@ if (!global.__crmStoreBoundConns) {
   global.__crmStoreBoundConns = new WeakSet()
 }
 
+const saveMessagesBatchTx = db.transaction((list) => {
+  for (const message of list) {
+    if (!message?.key?.id || !message?.message) continue
+    const chat = message.key.remoteJid
+    if (!chat) continue
+    const keys = Object.keys(message.message)
+    if (
+      keys.length > 0 &&
+      keys.every((k) => k === 'protocolMessage' || k === 'reactionMessage' || k === 'messageContextInfo')
+    ) {
+      continue
+    }
+    saveMessage(message, chat)
+  }
+})
+
 export function bind(conn) {
   if (!conn) return conn
   if (global.__crmStoreBoundConns.has(conn)) return conn
@@ -200,17 +221,116 @@ export function bind(conn) {
   global.__crmStoreBoundConns.add(conn)
 
   conn.ev.on('messages.upsert', ({ messages }) => {
+    if (!Array.isArray(messages) || messages.length === 0) return
     try {
-      for (const message of messages || []) {
-        if (!message?.key?.id) continue
-        const chat = message.key.remoteJid
-        if (!chat) continue
-        saveMessage(message, chat)
-      }
+      saveMessagesBatchTx(messages)
     } catch {}
   })
 
   return conn
+}
+
+const SECRET_CONTEXT = {
+  EVENT_EDIT: 'Event Edit',
+  MESSAGE_EDIT: 'Message Edit',
+  POLL_EDIT: 'Poll Edit',
+  POLL_ADD_OPTION: 'Poll Edit'
+}
+
+function secretEncTypeName(value) {
+  if (typeof value === 'string') return value
+  return proto.Message?.SecretEncryptedMessage?.SecretEncType?.[value] ?? value
+}
+
+function findMessageSecret(node, depth = 0, maxDepth = 12) {
+  if (!node || typeof node !== 'object' || depth > maxDepth) return null
+  if (node.messageContextInfo?.messageSecret) return node.messageContextInfo.messageSecret
+  for (const value of Object.values(node)) {
+    if (value && typeof value === 'object') {
+      const found = findMessageSecret(value, depth + 1, maxDepth)
+      if (found) return found
+    }
+  }
+  return null
+}
+
+function loadTargetSecret(chat, targetKey) {
+  try {
+    const row = loadMessage(targetKey.id, chat)
+    if (!row) return null
+
+    const normalized = proto.WebMessageInfo.toObject(proto.WebMessageInfo.fromObject(row), {
+      enums: Number,
+      longs: Number,
+      bytes: String,
+      defaults: false
+    })
+
+    const secretB64 = findMessageSecret(normalized.message)
+    if (!secretB64) return null
+
+    const key = normalized.key || {}
+    const senderJid = key.participant || targetKey.participant || key.remoteJid || targetKey.remoteJid
+    if (!senderJid) return null
+
+    return { messageSecret: Buffer.from(secretB64, 'base64'), senderJid }
+  } catch {
+    return null
+  }
+}
+
+export function decryptSecretEnvelope(msg, chat) {
+  try {
+    const secret = msg?.message?.secretEncryptedMessage
+    if (!secret) return msg
+
+    const type = secretEncTypeName(secret.secretEncType)
+    const context = SECRET_CONTEXT[type]
+    if (!context) return msg
+
+    const targetKey = secret.targetMessageKey
+    const targetId = targetKey?.id
+    if (!targetId || !secret.encPayload || !secret.encIv) return msg
+
+    const target = loadTargetSecret(chat, targetKey)
+    if (!target?.messageSecret || target.messageSecret.length !== 32) return msg
+
+    const senderJid = target.senderJid
+    const info = Buffer.concat([
+      Buffer.from(targetId, 'utf8'),
+      Buffer.from(senderJid, 'utf8'),
+      Buffer.from(senderJid, 'utf8'),
+      Buffer.from(context, 'utf8')
+    ])
+
+    const key = crypto.hkdfSync('sha256', target.messageSecret, Buffer.alloc(0), info, 32)
+    const encPayload = Buffer.from(secret.encPayload, 'base64')
+    const encIv = Buffer.from(secret.encIv, 'base64')
+    if (encIv.length !== 12 || encPayload.length < 16) return msg
+
+    const authTag = encPayload.subarray(-16)
+    const ciphertext = encPayload.subarray(0, -16)
+
+    const decipher = crypto.createDecipheriv('aes-256-gcm', Buffer.from(key), encIv)
+    decipher.setAuthTag(authTag)
+
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
+    const decoded = proto.Message.decode(plaintext)
+    const decrypted = proto.Message.toObject(decoded, { enums: Number, longs: Number, bytes: String, defaults: false })
+
+    return { ...msg, message: decrypted }
+  } catch {
+    return msg
+  }
+}
+
+export function close() {
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)')
+  } catch {}
+  try {
+    db.close()
+  } catch {}
 }
 
 export const crmstore = {
@@ -221,7 +341,9 @@ export const crmstore = {
   saveNode,
   loadNode,
   saveAdditionalNode,
-  bind
+  decryptSecretEnvelope,
+  bind,
+  close
 }
 
 export default crmstore

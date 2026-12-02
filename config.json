@@ -1,7 +1,7 @@
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.6.5",
+  "botVersion": "1.7.0",
   "ownerNumbers": [
     "628138174768"
   ],
@@ -17,12 +17,12 @@
   },
   "messages": {
     "permission": {
-      "owner": "[!] Access Denied. Nice try, but this command is reserved for my creator. You don't have the clearance.",
-      "group": "[!] Invalid Context. This command only works in groups. Go talk in a group instead of bothering me here.",
-      "private": "[!] Invalid Context. Keep this in private chat. The group doesn't need to see your business.",
-      "admin": "[!] Permission Required. You're not an admin here. Come back when you actually have power.",
-      "botAdmin": "[!] Bot Permission Required. I can't do that unless you make me an admin. Give me admin rights first.",
-      "registered": "*Already Registered*\n\nYou are already registered in the system. Don't waste my memory registering twice."
+      "owner": "*Akses Ditolak*\n\nPerintah ini hanya dapat digunakan oleh pemilik bot.",
+      "group": "*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di dalam grup.",
+      "private": "*Konteks Tidak Sesuai*\n\nPerintah ini hanya dapat digunakan di chat pribadi.",
+      "admin": "*Izin Diperlukan*\n\nPerintah ini hanya dapat digunakan oleh admin grup.",
+      "botAdmin": "*Izin Bot Diperlukan*\n\nJadikan bot sebagai admin grup terlebih dahulu untuk menjalankan perintah ini.",
+      "registered": "*Sudah Terdaftar*\n\nAkun kamu sudah terdaftar di sistem dan dapat menggunakan seluruh perintah bot."
     }
   }
 }

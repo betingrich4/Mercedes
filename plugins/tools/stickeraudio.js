@@ -5,16 +5,18 @@ import {
 import {
   downloadMedia,
   fetchBuffer,
-  convertBufferToPtt,
+  convertBufferToAudioStickerOpus,
+  extractViewOnceMessage,
   hasAudioStream
 } from '../../utils/myfunction.js'
-import { createSticker } from '../../utils/sticker.js'
+import { createSticker, getWebPDimensions } from '../../utils/sticker.js'
 
 const SESSION_TTL_MS = 5 * 60 * 1000
 const MAX_PENDING_SESSIONS = 200
 const URL_REGEX = /^https?:\/\/\S+$/i
+const CANCEL_KEYWORDS = ['cancel', 'reset', 'batal', 'hapus']
 
-// Short-lived in-memory pairing store for two-step visual + audio composition.
+// Penyimpanan sementara pasangan visual + audio untuk mode dua langkah.
 const pendingSessions = new Map()
 
 function getSessionKey(m) {
@@ -48,7 +50,6 @@ function clearPendingSession(m) {
   pendingSessions.delete(getSessionKey(m))
 }
 
-// Check RIFF/WEBP container header bytes.
 function isWebPBuffer(buffer) {
   return (
     Buffer.isBuffer(buffer) &&
@@ -64,7 +65,6 @@ function isWebPBuffer(buffer) {
   )
 }
 
-// Inspect WebP chunks (VP8X animation bit, ANIM, ANMF) to detect animated stickers.
 function isAnimatedWebP(buffer) {
   if (!isWebPBuffer(buffer)) return false
 
@@ -87,7 +87,6 @@ function isAnimatedWebP(buffer) {
   return false
 }
 
-// Extract visual media info (sticker, image, video, or video note) from a message node.
 function extractVisualSource(msgNode) {
   if (!msgNode) return null
   if (msgNode.stickerMessage) {
@@ -105,7 +104,17 @@ function extractVisualSource(msgNode) {
   return null
 }
 
-// Convert any visual source into a sticker buffer with accurate animation and mimetype metadata.
+function extractAudioSource(msgNode) {
+  if (!msgNode) return null
+  if (msgNode.audioMessage) {
+    return { kind: 'audio', msg: msgNode, node: msgNode.audioMessage }
+  }
+  if (msgNode.documentMessage && /^audio\//i.test(msgNode.documentMessage.mimetype || '')) {
+    return { kind: 'document', msg: msgNode, node: msgNode.documentMessage }
+  }
+  return null
+}
+
 async function prepareVisualSticker(visualSource) {
   const downloadType = visualSource.kind === 'ptv' ? 'video' : visualSource.kind
   const rawBuffer = visualSource.buffer || (await downloadMedia(visualSource.msg, downloadType))
@@ -117,46 +126,60 @@ async function prepareVisualSticker(visualSource) {
       return {
         stickerBuffer: rawBuffer,
         isAnimated: true,
+        isLottie: true,
         mimetype: node.mimetype || 'application/was',
         width: node.width || 512,
         height: node.height || 512
       }
     }
 
-    const stickerBuffer = isWebPBuffer(rawBuffer) ? rawBuffer : await createSticker(rawBuffer)
+    const stickerBuffer = isWebPBuffer(rawBuffer)
+      ? rawBuffer
+      : await createSticker(rawBuffer, { emojis: ['🔊'] })
     const isAnimated = Boolean(node.isAnimated) || isAnimatedWebP(stickerBuffer)
+    const dims = getWebPDimensions(stickerBuffer)
     return {
       stickerBuffer,
       isAnimated,
+      isLottie: false,
       mimetype: 'image/webp',
-      width: node.width || 512,
-      height: node.height || 512
+      width: dims.width || node.width || 512,
+      height: dims.height || node.height || 512
     }
   }
 
   const isVideo = visualSource.kind === 'video' || visualSource.kind === 'ptv'
-  const stickerBuffer = await createSticker(rawBuffer, { isVideo, unlimited: true, quality: 100 })
+  const stickerBuffer = await createSticker(rawBuffer, {
+    isVideo,
+    longDuration: isVideo,
+    emojis: ['🔊']
+  })
+  const dims = getWebPDimensions(stickerBuffer)
   return {
     stickerBuffer,
     isAnimated: isVideo || isAnimatedWebP(stickerBuffer),
+    isLottie: false,
     mimetype: 'image/webp',
-    width: 512,
-    height: 512
+    width: dims.width || 512,
+    height: dims.height || 512
   }
 }
 
-// Dispatch audioStickerMessage using native elaina-baileys sendStAudioMessage (v1.4.12+)
-// with an identical proto-level fallback for earlier elaina-baileys builds.
 async function dispatchAudioSticker(conn, m, visual, audio) {
   const stickerOptions = {
     isAnimated: visual.isAnimated,
     mimetype: visual.mimetype || 'image/webp',
     width: visual.width || 512,
-    height: visual.height || 512
+    height: visual.height || 512,
+    isAvatar: false,
+    isAiSticker: false,
+    isLottie: Boolean(visual.isLottie),
+    emojis: '🔊'
   }
   const audioOptions = {
     mimetype: 'audio/ogg; codecs=opus',
-    seconds: audio.seconds || 0
+    seconds: audio.seconds || 0,
+    ...(audio.waveform?.length ? { waveform: audio.waveform } : {})
   }
 
   if (typeof conn.sendStAudioMessage === 'function') {
@@ -214,116 +237,148 @@ async function dispatchAudioSticker(conn, m, visual, audio) {
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const trimmedText = (text || '').trim()
 
-  // Handle explicit cancellation of a two-step pairing session.
-  if (['cancel', 'reset'].includes(trimmedText.toLowerCase())) {
+  // Batalkan draf pemasangan dua langkah bila diminta.
+  if (CANCEL_KEYWORDS.includes(trimmedText.toLowerCase())) {
     const existing = getPendingSession(m)
     if (!existing) {
       return await m.reply(
-        `*No Pending Session*\n\n` +
-        `You do not have a saved visual or audio clip waiting to be combined.`
+        `*Tidak Ada Draf Aktif*\n\n` +
+        `Kamu belum memiliki visual atau audio yang sedang menunggu digabungkan.`
       )
     }
 
     clearPendingSession(m)
     return await m.reply(
-      `*Session Cleared*\n\n` +
-      `Your pending audio sticker draft has been discarded.`
+      `*Draf Dibatalkan*\n\n` +
+      `Draf stiker audio kamu telah dihapus.`
     )
   }
 
   const currentVisual = extractVisualSource(m.msg)
-  const quotedVisual = extractVisualSource(m.quoted?.msg)
-  const quotedAudio = m.quoted?.msg?.audioMessage
-    ? { msg: m.quoted.msg, node: m.quoted.msg.audioMessage }
-    : null
-  const audioUrl = URL_REGEX.test(trimmedText) ? trimmedText : null
+  let quotedVisual = extractVisualSource(m.quoted?.msg)
+  let quotedAudio = extractAudioSource(m.quoted?.msg)
 
+  // Dukung balasan media sekali lihat (foto, video, stiker, atau pesan suara).
+  if (m.quoted?.isViewOnce) {
+    const extracted = await extractViewOnceMessage(conn, m.quoted)
+    if (extracted.mediaType === 'audio') {
+      quotedAudio = {
+        kind: 'audio',
+        buffer: extracted.buffer,
+        node: { mimetype: extracted.mimetype }
+      }
+      quotedVisual = null
+    } else if (['image', 'video', 'ptv', 'sticker'].includes(extracted.mediaType)) {
+      quotedVisual = {
+        kind: extracted.mediaType,
+        buffer: extracted.buffer,
+        node: {
+          mimetype: extracted.mimetype,
+          isAnimated: extracted.isAnimated,
+          isLottie: extracted.isLottie
+        }
+      }
+    }
+  }
+
+  // Izinkan kirim gambar/video ber-caption perintah sambil membalas video untuk mengambil audionya.
+  if (currentVisual && !quotedAudio && quotedVisual && (quotedVisual.kind === 'video' || quotedVisual.kind === 'ptv')) {
+    quotedAudio = {
+      kind: 'video',
+      msg: quotedVisual.msg,
+      buffer: quotedVisual.buffer,
+      node: quotedVisual.node
+    }
+    quotedVisual = null
+  }
+
+  const audioUrl = URL_REGEX.test(trimmedText) ? trimmedText : null
   const visualSource = currentVisual || quotedVisual
   const pending = getPendingSession(m)
 
-  // 1. GUARD — contextual explanation when no visual, audio, or valid URL is provided.
+  // 1. GUARD — penjelasan kontekstual saat visual dan audio tidak ditemukan.
   if (!visualSource && !quotedAudio) {
     if (m.quoted) {
       return await m.reply(
-        `*Unsupported Media*\n\n` +
-        `The replied message type (${m.quoted.type || 'unknown'}) cannot be used to create an audio sticker.\n\n` +
-        `*Supported media:*\n` +
-        `- Visual: sticker, image, video, or video note\n` +
-        `- Audio: voice note, audio file, or direct audio URL`
+        `*Media Tidak Didukung*\n\n` +
+        `Tipe pesan yang dibalas (\`${m.quoted.type || 'tidak diketahui'}\`) tidak dapat dijadikan stiker audio.\n\n` +
+        `*Media Didukung:*\n` +
+        `- Visual : stiker, gambar, video, atau video note\n` +
+        `- Audio : pesan suara, berkas audio, suara video, atau tautan audio langsung`
       )
     }
 
     return await m.reply(
-      `*Audio Sticker Generator*\n\n` +
-      `Create a WhatsApp audio sticker that plays sound when tapped.\n\n` +
-      `*Creation methods:*\n` +
-      `- Reply to a video with sound using ${usedPrefix}${command}\n` +
-      `- Reply to a sticker, image, or video with ${usedPrefix}${command} <audio_url>\n` +
-      `- Send an image or video with caption ${usedPrefix}${command} while replying to an audio\n` +
-      `- Two-step pairing: reply to a sticker or image with ${usedPrefix}${command}, then reply to an audio with ${usedPrefix}${command}\n\n` +
-      `*Specifications:*\n` +
-      `- Supported visuals: sticker, image, video, or video note\n` +
-      `- Supported audio: voice note, audio file, or direct audio URL\n` +
-      `- Cancel a draft anytime with ${usedPrefix}${command} cancel\n\n` +
-      `Example:\n` +
-      `Reply to a video with ${usedPrefix}${command}`
+      `*Pembuat Stiker Audio*\n\n` +
+      `Buat stiker WhatsApp bersuara yang memutar audio saat ditekan.\n\n` +
+      `*Cara Pembuatan:*\n` +
+      `- Balas video bersuara dengan \`${usedPrefix}${command}\`\n` +
+      `- Balas stiker/gambar/video dengan \`${usedPrefix}${command} <tautan_audio>\`\n` +
+      `- Kirim gambar/video ber-caption \`${usedPrefix}${command}\` sambil membalas audio atau video\n` +
+      `- Mode dua langkah : balas stiker/gambar dengan \`${usedPrefix}${command}\`, lalu balas audio dengan \`${usedPrefix}${command}\`\n\n` +
+      `*Opsi Tambahan:*\n` +
+      `- Batalkan draf aktif : \`${usedPrefix}${command} batal\`\n\n` +
+      `*Contoh:*\n` +
+      `Balas video bersuara dengan \`${usedPrefix}${command}\``
     )
   }
 
-  // 2. VALIDATE — check argument URL format when provided.
+  // 2. VALIDATE — pastikan argumen teks berupa tautan audio HTTP/HTTPS valid.
   if (trimmedText && !audioUrl) {
     return await m.reply(
-      `*Invalid Audio URL*\n\n` +
-      `When passing an argument, provide a direct HTTP or HTTPS audio link (or type cancel to reset a draft).\n\n` +
-      `Example:\n` +
-      `Reply to a sticker with ${usedPrefix}${command} https://example.com/sound.mp3`
+      `*Tautan Audio Tidak Valid*\n\n` +
+      `Argumen \`${trimmedText}\` bukan tautan audio yang valid.\n` +
+      `Gunakan tautan \`http://\` atau \`https://\`, atau ketik \`${usedPrefix}${command} batal\` untuk menghapus draf.\n\n` +
+      `*Contoh:*\n` +
+      `Balas stiker dengan \`${usedPrefix}${command} https://example.com/suara.mp3\``
     )
   }
 
-  // Determine whether we have both visual and audio ready, or need to stash one half for two-step pairing.
   const isVideoVisual = visualSource && (visualSource.kind === 'video' || visualSource.kind === 'ptv')
   const hasExplicitAudio = Boolean(quotedAudio || audioUrl)
   const hasPendingAudio = pending?.kind === 'audio'
   const hasPendingVisual = pending?.kind === 'visual'
 
-  // Two-step save: audio only (no visual attached and no pending visual).
+  // Mode dua langkah: simpan audio terlebih dahulu bila visual belum tersedia.
   if (quotedAudio && !visualSource && !hasPendingVisual) {
-    const rawAudio = await downloadMedia(quotedAudio.msg, 'audio')
-    const ptt = await convertBufferToPtt(rawAudio)
+    const rawAudio = quotedAudio.buffer || (await downloadMedia(quotedAudio.msg, quotedAudio.kind))
+    const opus = await convertBufferToAudioStickerOpus(rawAudio)
     savePendingSession(m, {
       kind: 'audio',
       audio: {
-        buffer: ptt.buffer,
-        seconds: ptt.seconds || quotedAudio.node?.seconds || 0
+        buffer: opus.buffer,
+        seconds: opus.seconds || quotedAudio.node?.seconds || 0,
+        waveform: opus.waveform
       }
     })
 
     return await m.reply(
-      `*Audio Saved*\n\n` +
-      `Your audio clip is ready. Reply to a sticker, image, or video with ${usedPrefix}${command} within 5 minutes to generate the audio sticker.\n\n` +
-      `Use ${usedPrefix}${command} cancel to discard this draft.`
+      `*Audio Tersimpan*\n\n` +
+      `Klip audio siap digabungkan (berlaku \`5 menit\`).\n` +
+      `Balas stiker, gambar, atau video dengan \`${usedPrefix}${command}\` untuk menyelesaikan stiker audio.\n\n` +
+      `Gunakan \`${usedPrefix}${command} batal\` untuk membatalkan draf.`
     )
   }
 
-  // Two-step save: static/animated sticker or image only (no audio source and no pending audio).
+  // Mode dua langkah: simpan visual terlebih dahulu bila audio belum tersedia.
   if (visualSource && !isVideoVisual && !hasExplicitAudio && !hasPendingAudio) {
     const visual = await prepareVisualSticker(visualSource)
     savePendingSession(m, { kind: 'visual', visual })
 
     return await m.reply(
-      `*Visual Saved*\n\n` +
-      `Your visual is ready. Reply to an audio or voice note with ${usedPrefix}${command} within 5 minutes to complete the audio sticker.\n\n` +
-      `Use ${usedPrefix}${command} cancel to discard this draft.`
+      `*Visual Tersimpan*\n\n` +
+      `Visual stiker siap digabungkan (berlaku \`5 menit\`).\n` +
+      `Balas audio atau pesan suara dengan \`${usedPrefix}${command}\` untuk menyelesaikan stiker audio.\n\n` +
+      `Gunakan \`${usedPrefix}${command} batal\` untuk membatalkan draf.`
     )
   }
 
-  // 3. WORK — build visual sticker and OGG/Opus audio payloads.
+  // 3. WORK — bangun payload visual WebP dan audio Opus berkualitas tinggi.
   let visualResult = null
   let audioResult = null
 
   if (visualSource && isVideoVisual && !hasExplicitAudio && !hasPendingAudio) {
-    // One-step video with embedded sound.
-    const rawVideo = await downloadMedia(visualSource.msg, 'video')
+    const rawVideo = visualSource.buffer || (await downloadMedia(visualSource.msg, 'video'))
     const hasSound = await hasAudioStream(rawVideo)
 
     if (!hasSound) {
@@ -331,23 +386,23 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       savePendingSession(m, { kind: 'visual', visual })
 
       return await m.reply(
-        `*No Audio Track Found*\n\n` +
-        `This video does not contain an audio stream, so your animated visual has been saved as a draft.\n` +
-        `Reply to an audio or voice note with ${usedPrefix}${command} within 5 minutes to attach sound to it.`
+        `*Video Tanpa Suara*\n\n` +
+        `Video ini tidak memiliki trek audio sehingga visual animasinya disimpan sementara (berlaku \`5 menit\`).\n` +
+        `Balas audio atau pesan suara dengan \`${usedPrefix}${command}\` untuk memasangkan suaranya.`
       )
     }
 
-    const [visual, ptt] = await Promise.all([
+    const [visual, opus] = await Promise.all([
       prepareVisualSticker({ ...visualSource, buffer: rawVideo }),
-      convertBufferToPtt(rawVideo)
+      convertBufferToAudioStickerOpus(rawVideo)
     ])
     visualResult = visual
     audioResult = {
-      buffer: ptt.buffer,
-      seconds: ptt.seconds || visualSource.node?.seconds || 0
+      buffer: opus.buffer,
+      seconds: opus.seconds || visualSource.node?.seconds || 0,
+      waveform: opus.waveform
     }
   } else {
-    // Visual comes from the current command/reply or from a saved visual draft.
     if (visualSource) {
       visualResult = await prepareVisualSticker(visualSource)
     } else {
@@ -355,20 +410,30 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
       clearPendingSession(m)
     }
 
-    // Audio comes from replied audio, audio URL, or a saved audio draft.
     if (quotedAudio) {
-      const rawAudio = await downloadMedia(quotedAudio.msg, 'audio')
-      const ptt = await convertBufferToPtt(rawAudio)
+      const rawAudio = quotedAudio.buffer || (await downloadMedia(quotedAudio.msg, quotedAudio.kind))
+      if (quotedAudio.kind === 'video') {
+        const hasSound = await hasAudioStream(rawAudio)
+        if (!hasSound) {
+          return await m.reply(
+            `*Video Tanpa Suara*\n\n` +
+            `Video yang kamu balas tidak memiliki trek audio untuk dipasang pada stiker.`
+          )
+        }
+      }
+      const opus = await convertBufferToAudioStickerOpus(rawAudio)
       audioResult = {
-        buffer: ptt.buffer,
-        seconds: ptt.seconds || quotedAudio.node?.seconds || 0
+        buffer: opus.buffer,
+        seconds: opus.seconds || quotedAudio.node?.seconds || 0,
+        waveform: opus.waveform
       }
     } else if (audioUrl) {
       const rawAudio = await fetchBuffer(audioUrl)
-      const ptt = await convertBufferToPtt(rawAudio)
+      const opus = await convertBufferToAudioStickerOpus(rawAudio)
       audioResult = {
-        buffer: ptt.buffer,
-        seconds: ptt.seconds || 0
+        buffer: opus.buffer,
+        seconds: opus.seconds || 0,
+        waveform: opus.waveform
       }
     } else {
       audioResult = pending.audio
@@ -376,11 +441,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
   }
 
-  // 5. DELIVER — send audioStickerMessage and return the dispatch call.
+  // 4. DELIVER — kirim audioStickerMessage ke chat.
   return await dispatchAudioSticker(conn, m, visualResult, audioResult)
 }
 
-handler.help = ['stickeraudio', 'staudio', 'saudio']
+handler.help = ['stickeraudio', 'staudio', 'saudio', 'sa']
 handler.tags = ['tools']
 handler.command = ['stickeraudio', 'staudio', 'saudio', 'sa']
 

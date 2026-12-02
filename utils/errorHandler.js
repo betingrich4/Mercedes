@@ -30,26 +30,25 @@ export async function handlePluginError(err, { m, command, usedPrefix }) {
   // 3. Dispatch structured error notice directly to WhatsApp chat
   try {
     await m.reply(
-      `*Execution Fault Occurred*\n\n` +
-      `- Command : ${usedPrefix}${command}\n` +
-      `- Error   : ${err?.message || 'Unspecified Exception'}\n` +
-      `- Origin  : ${originLine}\n\n` +
-      `Detailed traceback logged to console.`
+      `*Terjadi Kesalahan Eksekusi*\n\n` +
+      `- Perintah : \`${usedPrefix}${command}\`\n` +
+      `- Pesan : \`${err?.message || 'Kesalahan tidak diketahui'}\`\n` +
+      `- Sumber : \`${originLine}\`\n\n` +
+      `Detail lengkap telah dicatat di konsol server.`
     )
   } catch {}
 }
 
 // ─── AUTOMATED REACTION & EXECUTION LIFECYCLE ─────────────────────────────────
 export async function executePlugin(plugin, m, extra) {
-  try {
-    // 1. Ingress reaction: Pending (⌛)
-    if (m.react) {
-      await m.react('⌛')
-    }
+  // Fire pending reaction concurrently so the plugin begins immediately with 0ms wait,
+  // while chaining the completion reaction after it to guarantee ⌛ always precedes ✔️/✖️.
+  const pendingReact = m.react ? m.react('⌛').catch(() => {}) : Promise.resolve()
 
+  try {
     logger.running(`Executing Command [${extra.usedPrefix}${extra.command}] from ${m.pushName || m.senderNumber}`)
 
-    // 2. Execute plugin entrypoint
+    // 1. Execute plugin entrypoint immediately (zero wait on ⌛ roundtrip)
     if (typeof plugin === 'function') {
       await plugin(m, extra)
     } else if (typeof plugin?.default === 'function') {
@@ -58,19 +57,19 @@ export async function executePlugin(plugin, m, extra) {
       throw new Error('Plugin entrypoint is not a valid callable function')
     }
 
-    // 3. Resolved reaction: Success (✔️)
+    // 2. Resolved reaction: Success (✔️) ordered after pending ⌛
     if (m.react) {
-      await m.react('✔️')
+      pendingReact.then(() => m.react('✔️')).catch(() => {})
     }
 
     logger.success(`Command [${extra.usedPrefix}${extra.command}] executed cleanly.`)
   } catch (err) {
-    // 4. Rejected reaction: Failure (✖️)
+    // 3. Rejected reaction: Failure (✖️) ordered after pending ⌛
     if (m.react) {
-      await m.react('✖️')
+      pendingReact.then(() => m.react('✖️')).catch(() => {})
     }
 
-    // 5. Log traceback to console and notify chat
+    // 4. Log traceback to console and notify chat
     await handlePluginError(err, {
       m,
       command: extra.command,

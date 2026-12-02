@@ -578,3 +578,80 @@ This release migrates the entire View-Once subsystem to upstream `elaina-baileys
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v1.7.0 ✧
+› Major Architecture, Performance & UX Standardization Release / Entrypoint `index.js`, Automatic Hot Reload, Zero-Queue Concurrency, Anti-500 Session Hardening, Native HD Media + Auto-MP3 Downloaders, Adaptive Quality-First Stickers & Full Indonesian Plugin Standardization
+
+This major release overhauls Marimo across five pillars: runtime speed & session stability (eliminating command queueing and recurring status `500` disconnects), automatic zero-disconnect hot reload, native HD media & auto-MP3 downloaders, an adaptive complexity-probed zero-freeze WebP encoder for animated/audio stickers, and complete Indonesian output standardization with strict validation across all managed plugins and system messages.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Entrypoint Migration & Packaging (`hab.js` ➔ `index.js`, `package.json`, `config.json`)
+    › Renamed primary bot entrypoint from `hab.js` to `index.js` (`git mv`) and updated `"main": "index.js"`.
+    › Added `"start": "node index.js"` in `package.json` so the bot launches cleanly via `npm start`.
+    › Bumped project & runtime version to `1.7.0` across `package.json` and `config.json`.
+    › Updated core file watchers in `utils/hotreload.js` and architecture documentation to reference `index.js`.
+
+[+] 2. Automatic Hot Reload System (`utils/hotreload.js` & `index.js`)
+    › Built a lightweight foreground process supervisor inside `index.js` (zero DB lock contention, clean Windows Ctrl+C handling, automatic respawn on exit code `75`).
+    › Instant zero-disconnect hot reload for `plugins/**/*.js` (mount, reload, unmount with `node --check` syntax guard), `config.json` (JSON validation + RAM cache invalidation), and `handler.js` (live in-process handler swap + O(1) command index rebuild).
+    › Syntax-checked graceful core restart when `index.js` or `utils/**/*.js` changes, preventing stale ESM module cache issues.
+
+[+] 3. Zero-Queue Concurrency, Performance & Anti-500 Session Hardening (`index.js`, `handler.js`, `utils/store.js`, `utils/crmstore.js`, `utils/myfunction.js`, `utils/errorHandler.js`)
+    › Zero-Queue Command Dispatch: Removed sequential `await` blocking in `messages.upsert` so fast commands (`!ping`, `!menu`) execute concurrently alongside heavy downloads/FFmpeg jobs without queueing.
+    › Non-Blocking Reactions (`utils/errorHandler.js`): Fired `⌛` reaction concurrently and chained `✔️` / `✖️` completion reactions after it, eliminating startup round-trip latency while preserving strict reaction ordering.
+    › Fixed Recurring Status `500` (`badSession` / `Stream Errored`) Disconnects:
+      - Stopped `store.pruneSessionKeys()` from deleting active Signal `pre-key` rows.
+      - Enabled `INITIAL_BOOTSTRAP` history sync and `fireInitQueries: true` so Baileys receives initial LID↔PN mappings cleanly.
+      - Added single-socket reconnect sequence guard (`activeConnSeq`), dead-socket teardown, exponential backoff with jitter, serialized `creds.update` write queue, `keepAliveIntervalMs: 25000`, `connectTimeoutMs: 30000`, and WAL `TRUNCATE` checkpointing on shutdown.
+    › Hot-Path Optimizations:
+      - O(1) command lookup index (`stringCommandMap` + `regexCommandList`) in `handler.js` with fast-path prefix gate before SQLite dedup and in-flight deduplicated `groupMetadata` caching.
+      - RAM-cached `getConfig()`, O(N) chunked `downloadMedia()`, and zero-`JSON.stringify` structural `detectViewOnce()` in `utils/myfunction.js`.
+      - Tuned SQLite PRAGMAs (`WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`, `temp_store = MEMORY`, `cache_size`, `mmap_size`), added indexes (`idx_messages_id`, `idx_messages_timestamp`, `idx_processed_at`), and batched `crmstore` `messages.upsert` writes inside a single transaction while skipping protocol/reaction noise.
+
+[+] 4. Native HD Media (`{ hd: true }`), Metadata Probing & Auto-MP3 Downloaders (`plugins/downloader/*`, `plugins/tools/*`, `utils/myfunction.js`)
+    › Upgraded `@rexxhayanasi/elaina-baileys` to upstream HEAD (`a364c6e`) and registered `ffmpeg-static` directory in `process.env.PATH` so Baileys's internal thumbnail extractor works natively on Windows.
+    › Added `probeVideoMetadata()` (width, height, rotation-aware aspect ratio, duration, `hasAudio`, `jpegThumbnail`), `convertBufferToMp3()` (192k stereo MP3), `convertBufferToAudioStickerOpus()` (64k Opus `-application audio` + 32-bar waveform), and `prepareLivePhotoMedia()` (H.264 `crf 17`, `192k` AAC) in `utils/myfunction.js`.
+    › TikTok Downloader (`plugins/downloader/tiktok.js`): Prioritizes 1080p `hdplay`, sends `{ video/image, hd: true }` and prefetches + sends `audio/mpeg` (`.mp3`) in parallel; supports optional `mp3`/`mp4` modes.
+    › Instagram Downloader (`plugins/downloader/instagram.js`): Replaced Cloudflare Turnstile-blocked scraping with open-source InstaFix OpenGraph mirrors (`eeinstagram.com`, `uuinstagram.com`, `kkinstagram.com`), sending HD images/videos/carousels + concurrent MP3 extraction for videos with sound and optional `mp3`/`mp4` modes.
+    › Enabled `{ hd: true }` on `rvo.js`, `gempa.js`, and the BMKG watcher in `index.js` (skipped on `@newsletter`), while keeping `livephoto.js` native ImgVid and `pushch.js` raw channel delivery intact.
+
+[+] 5. Adaptive Quality-First Zero-Freeze Animated & Audio Sticker Engine (`utils/sticker.js`, `plugins/tools/stickeraudio.js`)
+    › Engineered a fast 6-frame complexity & noise probe (`probeFrameBytes`) that measures per-frame WebP byte cost in ~200–500ms before full encoding:
+      - Clean videos receive zero blur, anti-aliased `area` downscaling, and peak sharpness (`512×512` HD for short clips, `384×384` for ~19s clips).
+      - Heavy CRT-scanline / VHS-grain / high-entropy videos automatically trigger pre-scale anti-scanline cleanup (`avgblur=sizeX=1:sizeY=2` + `hqdn3d=4:3:6:4`), cutting noise bytes by ~48% and jumping resolution from blurry `192×192` to crisp `320×320`–`352×352` at full 24s duration in ~3s (8× faster).
+    › Enforced empirically verified WhatsApp Mobile ceilings (`≤ 840 KB` including EXIF and `≤ 260 frames`, 0 sub-rectangle seams) so audio stickers never freeze on Android/iOS.
+    › Updated `stickeraudio.js` with `getWebPDimensions()`, `emojis: '🔊'`, `isAvatar/isAiSticker/isLottie: false`, 64k Opus + 32-bar waveform, view-once & audio-document support, and Indonesian cancel aliases (`batal`/`hapus`).
+
+[+] 6. Full Indonesian Output Standardization & Strict Validation (`plugins/**`, `handler.js`, `config.json`, `utils/errorHandler.js`, `utils/crmstore.js`)
+    › Standardized all 20 managed plugins (excluding `clonerow.js`), `config.json`, `handler.js`, `utils/errorHandler.js`, and `index.js` earthquake alerts to neutral, concise, professional Indonesian with consistent `*Bold*` headers, `` `backtick` `` commands/formats/examples/IDs/limits, `- ` bullets, zero body emojis, and zero waiting messages.
+    › Preserved ASCII box layouts for `menu.js`, `stats.js`, and `lastchat` in Indonesian with `*Bold*` + `` `backtick` `` styling, plus Indonesian day/month names in `getTimeInfo()`.
+    › Tightened input validation across all plugins (rejecting unknown menu categories, invalid gempa subcommands, invalid downloader modes, invalid CRM flags/`lastchat` counts, bad blacklist targets/self-ban attempts, and invalid `fakexnxx`/`register` fields with contextual Indonesian guidance).
+    › Eliminated all remaining local `try/catch` blocks inside plugins (`livephoto.js` ➔ `utils/myfunction.js`, `owner/crm.js` ➔ `utils/crmstore.js`) and added `m.mentionedJid` hydration in `smsg()`.
+
+✧ File Modification Matrix (v1.6.5 vs v1.7.0) ✧
+
+› hab.js ➔ index.js                 ➔ Renamed entrypoint, built-in hot-reload supervisor, zero-queue dispatch, anti-500 reconnect hardening, Indonesian BMKG alerts.
+› package.json & config.json        ➔ Bumped version to 1.7.0, set `"main": "index.js"`, added `"start": "node index.js"`, localized permission messages.
+› handler.js                        ➔ O(1) command index, fast-path prefix check, deduplicated group metadata cache, Indonesian system messages.
+› ./utils/hotreload.js              ➔ NEW: Instant zero-disconnect hot reloader for plugins, handler, config, plus graceful core restart.
+› ./utils/store.js                  ➔ Tuned SQLite PRAGMAs & indexes, stopped deleting live pre-keys, added `saveGroupMetadata()` and `close()`.
+› ./utils/crmstore.js               ➔ Batched `messages.upsert` transactions, added `decryptSecretEnvelope()` and `close()`.
+› ./utils/errorHandler.js           ➔ Non-blocking chained reactions (`⌛ → ✔️/✖️`) and Indonesian fault reporting.
+› ./utils/myfunction.js             ➔ Cached `getConfig()`, O(N) `downloadMedia()`, structural `detectViewOnce()`, `probeVideoMetadata()`, `convertBufferToMp3()`, `convertBufferToAudioStickerOpus()`, `prepareLivePhotoMedia()`, `m.mentionedJid`, Indonesian `getTimeInfo()`.
+› ./utils/sticker.js                ➔ Adaptive 6-frame complexity/noise-probed quality-first encoder (`≤ 840 KB`, `≤ 260 frames`, zero-freeze).
+› ./plugins/downloader/*            ➔ Standardized Indonesian HD + direct MP3 downloaders with optional `mp3`/`mp4` modes and InstaFix mirrors.
+› ./plugins/{fun,general,owner,tools,user}/* ➔ Standardized 20 plugins to Indonesian `*Bold*` + `` `backtick` `` format, strict validation, zero waiting messages, zero `try/catch`.
+› README.md & CHANGELOG.md          ➔ Updated documentation and appended v1.7.0 release notes.
+
+✧ Metadata ✧
+
+› Version : 1.7.0
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys HEAD)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

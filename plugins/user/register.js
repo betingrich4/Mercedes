@@ -2,57 +2,95 @@ import store from '../../utils/store.js'
 import { getConfig } from '../../utils/myfunction.js'
 
 const handler = async (m, { text, usedPrefix, command }) => {
-  // 1. GUARD — check if user is already registered.
+  const config = getConfig()
+  const botName = config.botName || 'Marimo'
+
+  // 1. GUARD — cek apakah pengguna sudah terdaftar sebelumnya.
   const registeredUser = store.getUser(m.sender)
   if (registeredUser && registeredUser.registeredAt) {
-    const config = getConfig()
     return await m.reply(
       config.messages?.permission?.registered ||
-      `*Already Registered*\n\nYou are already registered in the system.`
+      `*Sudah Terdaftar*\n\nAkun kamu sudah terdaftar di sistem ${botName}.`
     )
   }
 
-  // contextual explanation when registration input is missing.
-  if (!text) {
+  const cleanText = (text || '').trim()
+
+  // Tampilkan panduan bila argumen kosong.
+  if (!cleanText) {
     return await m.reply(
-      `*User Registration*\n\n` +
-      `Register your account to access habNoir bot commands.\n\n` +
-      `Format: ${usedPrefix}${command} name.age\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} habNoir.20`
+      `*Registrasi Pengguna*\n\n` +
+      `Daftarkan akun kamu agar dapat mengakses seluruh perintah ${botName}.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} nama.umur\`\n\n` +
+      `*Ketentuan:*\n` +
+      `- Panjang nama : \`2\`–\`32\` karakter\n` +
+      `- Rentang umur : \`5\`–\`100\` tahun\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} Budi.20\``
     )
   }
 
-  // 2. VALIDATE — contextual explanation when name or age input is invalid.
-  const rawParts = text.includes('.') ? text.split('.') : text.trim().split(/ +/)
-  const name = (rawParts[0] || '').trim()
-  const age = parseInt(rawParts[1] || '', 10)
+  // 2. VALIDATE — pisahkan nama & umur lalu validasi tiap field secara terpisah.
+  const rawParts = cleanText.includes('.')
+    ? cleanText.split('.').map((p) => p.trim())
+    : cleanText.split(/\s+/)
 
-  if (!name || isNaN(age) || age < 5 || age > 100) {
+  if (rawParts.length < 2 || rawParts.length > 2) {
     return await m.reply(
-      `*Invalid Registration Format*\n\n` +
-      `Please provide a valid name and age (between 5 and 100).\n\n` +
-      `Format: ${usedPrefix}${command} name.age\n\n` +
-      `Example:\n` +
-      `${usedPrefix}${command} habNoir.20`
+      `*Format Registrasi Tidak Valid*\n\n` +
+      `Pisahkan nama dan umur menggunakan titik \`.\` atau satu spasi.\n\n` +
+      `*Format:*\n` +
+      `\`${usedPrefix}${command} nama.umur\`\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} Budi.20\``
     )
   }
 
-  // 3. WORK — register user profile in SQLite database.
+  const [name, ageRaw] = rawParts
+
+  if (name.length < 2 || name.length > 32) {
+    return await m.reply(
+      `*Nama Tidak Valid*\n\n` +
+      `Panjang nama harus antara \`2\` hingga \`32\` karakter.\n` +
+      `- Input kamu : \`${name.length}\` karakter`
+    )
+  }
+
+  if (!/^\d+$/.test(ageRaw)) {
+    return await m.reply(
+      `*Umur Tidak Valid*\n\n` +
+      `Umur harus berupa angka bulat antara \`5\` hingga \`100\`.\n\n` +
+      `*Contoh:*\n` +
+      `\`${usedPrefix}${command} ${name}.20\``
+    )
+  }
+
+  const age = parseInt(ageRaw, 10)
+  if (age < 5 || age > 100) {
+    return await m.reply(
+      `*Umur Di Luar Batas*\n\n` +
+      `Umur yang diperbolehkan adalah \`5\` hingga \`100\` tahun.\n` +
+      `- Input kamu : \`${age}\` tahun`
+    )
+  }
+
+  // 3. WORK — simpan profil pengguna ke database SQLite.
   store.registerUser(m.sender, name, age)
 
-  // 4. DELIVER — return the send call.
+  // 4. DELIVER — kirim konfirmasi registrasi berhasil.
   return await m.reply(
-    `*Registration Successful*\n\n` +
-    `User Account Details:\n` +
-    `- Name   : ${name}\n` +
-    `- Age    : ${age}\n` +
-    `- Status : Registered Member\n\n` +
-    `You can now access all habNoir bot commands!`
+    `*Registrasi Berhasil*\n\n` +
+    `Akun kamu telah aktif di sistem ${botName}.\n\n` +
+    `*Detail Akun:*\n` +
+    `- Nama : \`${name}\`\n` +
+    `- Umur : \`${age} tahun\`\n` +
+    `- Status : \`Terdaftar\`\n\n` +
+    `Gunakan \`${usedPrefix}menu\` untuk melihat daftar perintah yang tersedia.`
   )
 }
 
-handler.help = ['register <name>.<age>']
+handler.help = ['register <nama>.<umur>']
 handler.tags = ['user']
 handler.command = ['register', 'reg']
 handler.private = true
