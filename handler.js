@@ -6,7 +6,7 @@ import { smsg, getConfig, cacheViewOnceMessage } from './utils/myfunction.js'
 
 const BOT_START_TIME = Date.now()
 let LAST_CONNECTED_AT = BOT_START_TIME
-const STALE_MESSAGE_MAX_AGE_MS = 20 * 1000
+const STALE_MESSAGE_MAX_AGE_MS = 45 * 1000
 const CLOCK_SKEW_TOLERANCE_MS = 2 * 1000
 const GROUP_CACHE_TTL_MS = 5 * 60 * 1000
 

@@ -1,7 +1,7 @@
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.7.0",
+  "botVersion": "1.7.1",
   "ownerNumbers": [
     "628138174768"
   ],
@@ -10,10 +10,17 @@
     "author": "habNoir"
   },
   "channelID": "120363429995207955@newsletter",
+  "callDebug": false,
   "prefix": {
     "multi": false,
     "single": "!",
-    "list": ["!", ".", "/", "#", "?"]
+    "list": [
+      "!",
+      ".",
+      "/",
+      "#",
+      "?"
+    ]
   },
   "messages": {
     "permission": {

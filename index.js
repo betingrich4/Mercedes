@@ -107,6 +107,8 @@ async function startWorker() {
     handlerMod,
     myfunctionMod,
     hotreloadMod,
+    calldebugMod,
+    offlineSyncMod,
     ffmpegMod,
     ffmpegPathMod
   ] = await Promise.all([
@@ -120,6 +122,8 @@ async function startWorker() {
     import('./handler.js'),
     import('./utils/myfunction.js'),
     import('./utils/hotreload.js'),
+    import('./utils/calldebug.js'),
+    import('./utils/offlineSync.js'),
     import('fluent-ffmpeg'),
     import('ffmpeg-static')
   ])
@@ -140,6 +144,8 @@ async function startWorker() {
     invalidateConfigCache
   } = myfunctionMod
   const { startHotReloader, normalizePluginKey } = hotreloadMod
+  const { bindCallDebugger } = calldebugMod
+  const { bindOfflineSyncGuard } = offlineSyncMod
   const ffmpeg = ffmpegMod.default
   const ffmpegPath = ffmpegPathMod.default
 
@@ -273,6 +279,9 @@ async function startWorker() {
   function teardownSocket(sock) {
     if (!sock) return
     try {
+      sock.__offlineSyncCleanup?.()
+    } catch {}
+    try {
       sock.ev.removeAllListeners()
     } catch {}
     try {
@@ -361,6 +370,9 @@ async function startWorker() {
 
     activeSock = sock
 
+    // Fix upstream Baileys >100 offline_batch stall and un-acked top-level <status> stanzas
+    sock.__offlineSyncCleanup = bindOfflineSyncGuard(sock).cleanup
+
     // Serialize creds.update persistence so rapid pre-key/session mutations never race.
     sock.ev.on('creds.update', () => {
       credsSaveQueue = credsSaveQueue
@@ -368,10 +380,11 @@ async function startWorker() {
         .catch((err) => logger.warn(`Credential flush warning: ${err?.message || err}`))
     })
 
-    // Bind WhatsApp events (Contacts, LID, Messages, Groups, View-Once snapshots) to SQLite store
+    // Bind WhatsApp events (Contacts, LID, Messages, Groups, View-Once snapshots, Call Debug) to SQLite store
     store.bind(sock.ev)
     crmstore.bind(sock)
     getViewOnceExtractor(sock)
+    bindCallDebugger(sock)
 
     if (!state.creds.registered && authMethod === '1' && !pairingCodeRequested) {
       pairingCodeRequested = true

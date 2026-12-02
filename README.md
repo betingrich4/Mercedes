@@ -2,7 +2,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v1.7.0                                           │
+│  Marimo ── v1.7.1                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
 │  Built on Elaina-Baileys Modernized Socket Architecture     │
 └─────────────────────────────────────────────────────────────┘
@@ -29,7 +29,8 @@ Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top
 | Dual Connection Gateway | Supports 8-character pairing codes with international number validation and terminal-rendered QR codes. |
 | Automatic Hot Reload | Built-in foreground supervisor + recursive watcher (`utils/hotreload.js`) reloads `plugins/**`, `handler.js`, and `config.json` live with zero disconnect, and gracefully restarts on core `index.js` / `utils/**` edits after `node --check`. |
 | Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), and in-flight deduplicated group metadata caching. |
-| Anti-500 Hardened SQLite WAL Store | Persists session keys (without pruning live pre-keys), contacts, LID mappings, groups, users, view-once snapshots, and blacklists via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, and single-socket exponential backoff reconnect. |
+| Anti-500 & Offline-Sync Hardened SQLite WAL Store | Persists session keys (without pruning live pre-keys), contacts, LID mappings, groups, users, view-once snapshots, call logs, and blacklists via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, multi-batch `offline_batch` catch-up draining (`utils/offlineSync.js`), top-level `<status>` stanza ACKing, and single-socket exponential backoff reconnect. |
+| Forensic Call Debugger (`!calldebug`) | Non-root Linked Device `CB:call` interceptor (`utils/calldebug.js`) that captures call signaling, decodes binary `<te>`/`<te2>` IPv4/IPv6 endpoints, classifies Meta/TURN relays vs peer IPs with geolocation, persists history in SQLite, and dispatches a single consolidated post-call report to self-chat (default `off`, toggle via `!calldebug on/off`). |
 | Native HD Media & Auto-MP3 Downloaders | TikTok (`!tt`) and zero-CAPTCHA Instagram (`!ig`) downloaders automatically deliver HD videos/photos (`{ hd: true }`) along with `MP3` audio (when available), plus optional `mp3`/`mp4` modes. |
 | Adaptive Zero-Freeze Sticker & Audio Sticker Engine | Fast 6-frame complexity & CRT-scanline/VHS-noise probe encodes full-canvas animated WebP strictly within WhatsApp Mobile limits (`≤ 840 KB`, `≤ 260 frames`, 0 seams) paired with 64k Opus + 32-bar waveform for `!sa`. |
 | Deep View-Once Extractor (`!rvo`) | Powered by `ExtracViewOnceMessageTYPE` + SQLite write-through persistence across all 7 View-Once types (text, image, video, audio, video note, document, sticker). |
@@ -59,10 +60,12 @@ marimo/
 │   ├── menu_gif.mp4           # Menu video asset (pre-uploaded CDN cache)
 │   └── menu_voice.ogg         # Menu voice note asset (48kHz Mono Opus)
 ├── utils/
+│   ├── calldebug.js           # Raw CB:call forensic interceptor, binary IP decoder & single post-call reporter
+│   ├── offlineSync.js         # Multi-batch offline_batch drainer & top-level <status> ACK resilience guard
 │   ├── hotreload.js           # Automatic file watcher (instant reload + safe core restart)
 │   ├── logger.js              # Structured terminal logger & event inspector
 │   ├── errorHandler.js        # Centralized fault trap & non-blocking ⌛ → ✔️ / ✖️ lifecycle
-│   ├── store.js               # Tuned SQLite WAL store (auth, contacts, groups, users, bans)
+│   ├── store.js               # Tuned SQLite WAL store (auth, contacts, groups, users, bans, call_logs)
 │   ├── crmstore.js            # SQLite protobuf store, batched upserts & secret decryption
 │   ├── sticker.js             # Adaptive complexity-probed zero-freeze WebP/EXIF engine
 │   └── myfunction.js          # Core helpers: RAM config cache, media probes, Opus/MP3/LivePhoto
@@ -70,7 +73,7 @@ marimo/
     ├── downloader/            # TikTok (!tt) & Instagram (!ig) HD + MP3 downloaders
     ├── fun/                   # Brat, Brat2 (animated), BratG, FakeXNXX
     ├── general/               # Menu & System Stats / Ping
-    ├── owner/                 # Blacklist manager, Push Channel (!pushch), CRM Debug Suite
+    ├── owner/                 # Blacklist manager, Call Debug (!calldebug), Push Channel (!pushch), CRM Suite
     ├── tools/                 # Gempa (BMKG), LivePhoto, RVO, Sticker, Sticker Audio, CRM Relay
     └── user/                  # Private-chat Member Registration (!register)
 ```
@@ -121,7 +124,7 @@ Edit `config.json` to match your setup:
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.7.0",
+  "botVersion": "1.7.1",
   "ownerNumbers": [
     "628138174768"
   ],
@@ -130,6 +133,7 @@ Edit `config.json` to match your setup:
     "author": "habNoir"
   },
   "channelID": "120363429995207955@newsletter",
+  "callDebug": false,
   "prefix": {
     "multi": false,
     "single": "!",
@@ -156,6 +160,7 @@ Edit `config.json` to match your setup:
 | `ownerNumbers` | Array of phone numbers granted owner privileges |
 | `stickerData` | Default sticker pack name and publisher attribution |
 | `channelID` | WhatsApp Channel JID used for newsletter attribution headers |
+| `callDebug` | `true` enables post-call forensic reports to self-chat (default `false`, toggle via `!calldebug on/off`) |
 | `prefix.multi` | `true` enables all prefixes in `prefix.list`; `false` uses only `prefix.single` |
 | `messages.permission` | Standardized permission & registration notices |
 
@@ -202,6 +207,7 @@ While running, saving any file under `plugins/`, `handler.js`, `config.json`, `u
 | `blacklist` / `ban` / `blockchat` | owner | Blokir pengguna atau grup secara sementara (`10m`, `2h`, `1d`) atau permanen | Owner Only |
 | `unblacklist` / `unban` / `unblockchat` | owner | Keluarkan pengguna atau grup dari daftar hitam | Owner Only |
 | `listblacklist` / `listban` | owner | Tampilkan seluruh entri daftar hitam aktif beserta sisa durasi | Owner Only |
+| `calldebug` / `cdebug` / `callinfo` / `lastcall` | owner | Kontrol Call Debug (`on`/`off`/`status`), riwayat panggilan (`last`), detail, dan stanza XML mentah (`raw`) | Owner Only |
 | `crm` / `crm2` / `insp` / `adn` / `relay` / `lastchat` / `fn` / `proto` | owner | CRM Debug Suite untuk inspeksi Protobuf, stanza XML, dan riwayat SQLite | Owner Only |
 
 ## Plugin Specification

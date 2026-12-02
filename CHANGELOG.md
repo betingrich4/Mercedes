@@ -655,3 +655,59 @@ This major release overhauls Marimo across five pillars: runtime speed & session
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v1.7.1 ✧
+› Maintenance & Feature Release / Non-Root Forensic Call Debugger (`!calldebug`), Single Post-Call Report Pipeline, Multi-Batch Offline Queue Catch-Up & `<status>` Stanza ACK Resilience
+
+This release introduces a non-root WhatsApp Linked Device Call Debugger inspired by call signaling inspection tools (dispatched once per call to self-chat after completion, disabled by default) and resolves a critical silent-socket bug caused by upstream Baileys offline batch stalling and unacknowledged `<status>` stanzas.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Forensic Call Debugger Subsystem (`utils/calldebug.js`, `plugins/owner/calldebug.js`, `utils/store.js`, `index.js`, `config.json`)
+    › Raw Signaling Interceptor (`bindCallDebugger(sock)`):
+      - Hooks directly into raw `CB:call` binary nodes on `sock.ws` without requiring root/Xposed.
+      - Captures full call lifecycle signaling (`offer`, `preaccept`, `accept`, `relaylatency`, `reject`, `terminate`, `timeout`), client platform & app version, audio/video codecs (`opus`, video `enc`/orientation), network medium, encryption/capability tags, relay latencies (latest/min/avg), and ring/talk durations.
+    › Binary Endpoint Decoder & IP Geolocation:
+      - Decodes binary `<te>`, `<te2>`, `<rte>`, and `<relay>` payloads (6–8 byte IPv4+port and 18–20 byte IPv6+port) alongside string IP attributes.
+      - Classifies peer public IPs, private/LAN IPs, and Meta/TURN relays (including `57.144.x.x`, `2a03:2880:`, `face:b00c`, `<te2>`, and STUN/TURN ports `3478`/`3480`), enriching peer & relay IPs via cached `ip-api.com` lookups (ISP, ASN, city/region/country, timezone, VPN/proxy/hosting flags).
+    › Strict Single Post-Call Dispatch & Peer/Self Separation:
+      - Ignores non-terminal E2E negotiation rejects (`reason="enc"`, `e2e`, `retry`, `decryption_failed`, `no_session`) and skips stale `offline` call replays on reconnect.
+      - Uses a debounced 3-second quiet settle window (capped at 10s) after a true terminal stanza (`terminate` / `timeout` / real `reject`) so trailing packets (such as `<accept>` arriving milliseconds after `accepted_elsewhere`) merge into one complete session.
+      - Enforces a hard per-`callId` deduplication map (`dispatchedCalls`, 30-min TTL) guaranteeing at most **1** Call Debug message per call to the bot's own self-chat.
+      - Separates stanzas originating from the bot's own device (`isJidSelf`) from peer stanzas so own platform/IPs (`Perangkat Sendiri`, `IP Perangkat Sendiri`) never overwrite peer identity or peer endpoints.
+    › SQLite Persistence & Owner Controls:
+      - Added `call_logs` table (capped at 100 latest calls) and prepared CRUD helpers in `utils/store.js`.
+      - Added `"callDebug": false` default setting in `config.json` (persisted dynamically via `setCallDebugEnabled`).
+      - Added owner-only plugin `plugins/owner/calldebug.js` (`!calldebug`, `!cdebug`, `!callinfo`, `!lastcall`) supporting `on`, `off`, `status`, `last [jumlah]`, `detail [#id]`, and `raw [#id] [-file]`.
+
+[+] 2. Offline Catch-Up Multi-Batch Drain & `<status>` Stanza ACK Guard (`utils/offlineSync.js`, `index.js`, `handler.js`)
+    › Resolved Silent Connected Session Stall (Upstream Baileys >100 `offline_batch` Bug):
+      - Root Cause: When an account accumulated more than 100 queued offline stanzas (`offline_preview`), upstream Baileys only sent a single `<ib><offline_batch count="100"/></ib>` and never requested subsequent batches — causing WhatsApp's server to hold back both the remaining backlog and all new real-time messages indefinitely even though `connection === 'open'` and the linked session remained intact.
+      - Fix: Built userland `bindOfflineSyncGuard(sock)` in `utils/offlineSync.js` (survives `npm install` without patching `node_modules`) that tracks `offline` frames and continuously requests subsequent `offline_batch count="100"` chunks with a 4-second idle-stall watchdog until `<ib><offline>` arrives, logging live sync progress to the terminal.
+    › Top-Level `<status>` Stanza ACK Guard:
+      - Added a `CB:status` listener in `utils/offlineSync.js` that replies with `<ack class="status" .../>` for accounts receiving status updates as top-level `<status>` nodes, preventing recurring ~50-minute `Stream Errored (ack)` / `badSession` disconnects and offline redelivery loops.
+    › Post-Connect Real-Time Window Tuning (`handler.js`):
+      - Increased `STALE_MESSAGE_MAX_AGE_MS` from `20s` to `45s` while keeping `readyCutoff` strict so real-time messages arriving while a large offline backlog finishes draining are processed cleanly without replaying pre-connect history.
+
+✧ File Modification Matrix (v1.7.0 vs v1.7.1) ✧
+
+› package.json & config.json        ➔ Bumped version to 1.7.1; added `"callDebug": false` default flag.
+› index.js                          ➔ Wired `bindOfflineSyncGuard(sock)` + teardown cleanup and `bindCallDebugger(sock)`.
+› handler.js                        ➔ Tuned `STALE_MESSAGE_MAX_AGE_MS` to 45s for post-drain live message continuity.
+› ./utils/calldebug.js              ➔ NEW: Non-root `CB:call` forensic engine, binary IPv4/IPv6 decoder, Meta/TURN classifier, single post-call self-chat dispatcher.
+› ./utils/offlineSync.js            ➔ NEW: Multi-batch `offline_batch` drainer + idle-stall watchdog and `CB:status` ACK guard.
+› ./utils/store.js                  ➔ Added `call_logs` table, index, prepared statements, and call log CRUD methods.
+› ./plugins/owner/calldebug.js      ➔ NEW: Owner command plugin (`calldebug`, `cdebug`, `callinfo`, `lastcall`) for toggling and inspecting call debug logs.
+› README.md & CHANGELOG.md          ➔ Updated documentation, config schema, command table, and appended v1.7.1 release notes.
+
+✧ Metadata ✧
+
+› Version : 1.7.1
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys HEAD)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

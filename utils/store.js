@@ -102,9 +102,27 @@ db.exec(`
     PRIMARY KEY (remoteJid, id)
   );
 
+  CREATE TABLE IF NOT EXISTS call_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    callId TEXT NOT NULL UNIQUE,
+    callerJid TEXT,
+    callerPn TEXT,
+    callerName TEXT,
+    isVideo INTEGER DEFAULT 0,
+    isGroup INTEGER DEFAULT 0,
+    status TEXT,
+    reason TEXT,
+    durationSec INTEGER DEFAULT 0,
+    summary TEXT,
+    rawJson TEXT,
+    createdAt INTEGER NOT NULL,
+    updatedAt INTEGER NOT NULL
+  );
+
   CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
   CREATE INDEX IF NOT EXISTS idx_processed_at ON processed_messages(processedAt);
+  CREATE INDEX IF NOT EXISTS idx_call_logs_created ON call_logs(createdAt);
 `)
 
 // ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
@@ -224,7 +242,39 @@ const stmts = {
     INSERT OR IGNORE INTO processed_messages (remoteJid, id, processedAt)
     VALUES (?, ?, ?)
   `),
-  deleteOldProcessedMsgs: db.prepare(`DELETE FROM processed_messages WHERE processedAt < ?`)
+  deleteOldProcessedMsgs: db.prepare(`DELETE FROM processed_messages WHERE processedAt < ?`),
+
+  upsertCallLog: db.prepare(`
+    INSERT INTO call_logs (
+      callId, callerJid, callerPn, callerName, isVideo, isGroup,
+      status, reason, durationSec, summary, rawJson, createdAt, updatedAt
+    ) VALUES (
+      @callId, @callerJid, @callerPn, @callerName, @isVideo, @isGroup,
+      @status, @reason, @durationSec, @summary, @rawJson, @createdAt, @updatedAt
+    )
+    ON CONFLICT(callId) DO UPDATE SET
+      callerJid = coalesce(excluded.callerJid, call_logs.callerJid),
+      callerPn = coalesce(excluded.callerPn, call_logs.callerPn),
+      callerName = coalesce(excluded.callerName, call_logs.callerName),
+      isVideo = excluded.isVideo,
+      isGroup = excluded.isGroup,
+      status = excluded.status,
+      reason = coalesce(excluded.reason, call_logs.reason),
+      durationSec = excluded.durationSec,
+      summary = excluded.summary,
+      rawJson = excluded.rawJson,
+      updatedAt = excluded.updatedAt
+  `),
+  getCallLogById: db.prepare(`SELECT * FROM call_logs WHERE id = ? LIMIT 1`),
+  getCallLogByCallId: db.prepare(`SELECT * FROM call_logs WHERE callId = ? LIMIT 1`),
+  getLatestCallLog: db.prepare(`SELECT * FROM call_logs ORDER BY updatedAt DESC, id DESC LIMIT 1`),
+  listCallLogs: db.prepare(`SELECT * FROM call_logs ORDER BY updatedAt DESC, id DESC LIMIT ?`),
+  countCallLogs: db.prepare(`SELECT COUNT(*) as count FROM call_logs`),
+  pruneCallLogs: db.prepare(`
+    DELETE FROM call_logs WHERE id NOT IN (
+      SELECT id FROM call_logs ORDER BY updatedAt DESC, id DESC LIMIT ?
+    )
+  `)
 }
 
 // ─── RETRY COUNTER CACHE (BAILEYS BUFFER GUARD) ──────────────────────────────
@@ -661,6 +711,52 @@ export const store = {
 
   pruneViewOnce: (maxAgeMs = 24 * 60 * 60 * 1000) => {
     return stmts.deleteViewOnce.run(Date.now() - maxAgeMs).changes
+  },
+
+  // 8. Forensic Call Debug Logs
+  saveCallLog: (entry) => {
+    if (!entry?.callId) return null
+    const now = Date.now()
+    stmts.upsertCallLog.run({
+      callId: String(entry.callId),
+      callerJid: entry.callerJid || null,
+      callerPn: entry.callerPn || null,
+      callerName: entry.callerName || null,
+      isVideo: entry.isVideo ? 1 : 0,
+      isGroup: entry.isGroup ? 1 : 0,
+      status: entry.status || 'unknown',
+      reason: entry.reason || null,
+      durationSec: Number(entry.durationSec) || 0,
+      summary: entry.summary || '',
+      rawJson: typeof entry.rawJson === 'string' ? entry.rawJson : JSON.stringify(entry.rawJson || {}),
+      createdAt: entry.createdAt || now,
+      updatedAt: now
+    })
+    stmts.pruneCallLogs.run(100)
+    return stmts.getCallLogByCallId.get(String(entry.callId)) || null
+  },
+
+  getCallLogById: (id) => {
+    if (!Number.isFinite(Number(id))) return null
+    return stmts.getCallLogById.get(Number(id)) || null
+  },
+
+  getCallLogByCallId: (callId) => {
+    if (!callId) return null
+    return stmts.getCallLogByCallId.get(String(callId)) || null
+  },
+
+  getLatestCallLog: () => {
+    return stmts.getLatestCallLog.get() || null
+  },
+
+  listCallLogs: (limit = 10) => {
+    const safeLimit = Math.min(Math.max(Number(limit) || 10, 1), 50)
+    return stmts.listCallLogs.all(safeLimit)
+  },
+
+  getCallLogsCount: () => {
+    return stmts.countCallLogs.get()?.count || 0
   }
 }
 
