@@ -8,3 +8,4 @@ npm-debug.log*
 .gitignore
 package-lock.json
 plugins/owner/clonerow.js
+.marimo-backups/

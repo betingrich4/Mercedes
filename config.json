@@ -1,7 +1,7 @@
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.8.0",
+  "botVersion": "1.8.5",
   "ownerNumbers": [
     "628138174768"
   ],
@@ -12,6 +12,18 @@
   "channelID": "120363429995207955@newsletter",
   "callDebug": false,
   "defaultGroupBlacklist": true,
+  "autoUpdate": {
+    "enabled": true,
+    "autoApply": false,
+    "mode": "safe",
+    "repo": "habNoir/marimo",
+    "branch": "main",
+    "checkIntervalHours": 6,
+    "notifyOwner": true,
+    "ignoreFiles": [
+      "config.json"
+    ]
+  },
   "prefix": {
     "multi": false,
     "single": "!",

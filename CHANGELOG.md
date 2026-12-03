@@ -778,3 +778,63 @@ This release introduces a unified User & Chat Management architecture backed by 
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v1.8.5 ✧
+› Pairing Code Resilience & Recode-Safe Auto-Updater Release / `elaina-baileys` `de8a2e8` Sync, Handshake-Aware Pairing Guard, SQLite Auth Hardening & Multi-Mode Base Updater (`!update`)
+
+This release resolves a critical pairing code timeout bug caused by an upstream stanza regression, hardens SQLite session persistence against incomplete half-paired credentials, syncs `@rexxhayanasi/elaina-baileys` to `de8a2e8` (WA Web client revision `1057098192`), and introduces a recode-safe version checker and auto-updater designed specifically for customized deployments.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Pairing Code Protocol Guard & Authentication Hardening (`utils/pairingGuard.js`, `utils/store.js`, `index.js`)
+    › Fixed Pairing Code Timeout (`408` Silent Server Drop):
+      - Diagnosed upstream `@rexxhayanasi/elaina-baileys` commit `9f318cd`, which moved `jid` off `<link_code_companion_reg>` attributes into a nested `<link_code_primary_by_phone_deprecated><link_code_companion_reg jid="..."/></link_code_primary_by_phone_deprecated>` child that WhatsApp servers silently drop until timeout.
+      - Built `bindPairingCodeGuard()` in `utils/pairingGuard.js` to detect the upstream stanza bug automatically, send the compliant `companion_hello` IQ with `jid` on `<link_code_companion_reg>`, roll back temporary `creds.me` / `creds.pairingCode` on failure/timeout/socket close, and automatically turn into a no-op once upstream reverts the regression.
+    › Hardened SQLite Session Integrity (`utils/store.js`, `index.js`):
+      - Wrapped `useSqliteAuthState.saveCreds()` with `canPersistAuthCreds()` so half-paired credentials (`me.id` present while `registered: false` and `account` missing) are never written to `session.db`.
+      - Added startup detection (`isIncompletePairingCreds()`) in `index.js` to purge stale half-paired credentials cleanly before `makeWASocket`'s `ensureAuthCreds()` check, and migrated legacy completed QR sessions automatically (`migrateLegacyAuthCreds()`).
+      - Replaced the blind `setTimeout(..., 3000)` pairing code trigger with handshake-aware triggering on the first `qr` update (with a 10-second open-socket fallback) and proper flag reset when a connection drops before pairing completes.
+    › Synced `@rexxhayanasi/elaina-baileys` to `de8a2e8`:
+      - Updated WA Web client revision pin to `[2, 3000, 1057098192]` (`4bd52ef`) with synchronized `WAProto` definitions (`audioStickerPackMessage`, `AudioMessage.caption`, `PollCreationMessage.shuffleOptions`) and upstream `ensureAuthCreds()` / `abortPendingPairing()` (`de8a2e8`).
+    › Dynamic Terminal Version Banner (`utils/logger.js`):
+      - Replaced hardcoded `v1.5` strings in `logger.banner()` and `logger.connected()` with live version reading from `package.json`.
+
+[+] 2. Recode-Safe Base Version Checker & Auto-Updater (`utils/updater.js`, `plugins/owner/update.js`, `utils/hotreload.js`, `config.json`)
+    › 6-Layer Recode Protection Engine (`utils/updater.js`):
+      - Per-File Recode Detection: compares local files against upstream base commits (Git `HEAD`, `merge-base`, or `database/update-manifest.json` for non-Git ZIP installations) using CRLF-normalized Git blob SHA-1 hashes so Windows line endings never trigger false positives. Custom untracked files and plugins are never modified or deleted.
+      - Three Update Strategies (`autoUpdate.mode`):
+        - `safe` *(default)*: updates only unmodified tracked files and adds new files; skips every locally recoded file untouched and stores upstream copies in `.marimo-backups/<id>/pending/` for manual review.
+        - `merge`: runs lossless 3-way `git merge-file` on non-overlapping edits with `node --check` verification, while safely aborting and preserving original files whenever overlapping conflicts occur (never writes conflict markers into live code).
+        - `core`: updates only core runtime files (`index.js`, `handler.js`, `utils/*`, `package.json`) while leaving the entire `plugins/` directory untouched.
+      - Smart-Merge for `config.json` & `package.json`: preserves 100% of existing user configuration (`botName`, `ownerNumbers`, `prefix`, custom keys) and extra user-installed npm dependencies/scripts while adding only new upstream schema keys and updating core package versions.
+      - Permanent File Locking: supports locking custom files/directories via `config.json -> autoUpdate.ignoreFiles` or `.updateignore`.
+      - Atomic Staging, Syntax Gate & Rollback: downloads all target files into memory first with bounded parallel retries (concurrency `6`, 3 attempts, 30s timeout), suspends hot-reloading mid-write (`stopHotReloader.setSuspended`), writes pre-update snapshots into `.marimo-backups/` (retaining the latest 5), verifies every touched `.js` file with `node --check` (auto-rolling back on syntax or `npm install` failure), and triggers clean supervisor restarts (`exit 75`) when core files change.
+    › Startup & Periodic Version Watcher (`startUpdateWatcher` in `index.js`):
+      - Runs 8 seconds after boot and every `checkIntervalHours` (default `6` hours), logging update availability and recode counts to console and notifying owners once per new commit on WhatsApp (`autoApply: false` by default so code is never altered silently unless explicitly enabled).
+    › Owner Management Plugin (`plugins/owner/update.js`):
+      - Added `!update` (aliases: `cekversi`, `version`, `autoupdate`) with subcommands `check [mode]`, `apply [mode]`, `mode <safe|merge|core>`, `auto <on|off>`, `ignore <list|add|del> [path]`, `backups`, and `rollback [id]`.
+
+✧ File Modification Matrix (v1.8.0 vs v1.8.5) ✧
+
+› package.json & config.json        ➔ Bumped version to `1.8.5`; added `autoUpdate` configuration block; updated `@rexxhayanasi/elaina-baileys` to `de8a2e8`.
+› .gitignore                        ➔ Ignored `.marimo-backups/` update snapshot directory.
+› index.js                          ➔ Integrated `bindPairingCodeGuard`, handshake-aware pairing code trigger, startup incomplete-auth recovery, updater runtime hooks, and `startUpdateWatcher`.
+› ./utils/pairingGuard.js           ➔ NEW: Self-disabling pairing code stanza guard (`9f318cd` workaround) and shared auth integrity/migration helpers.
+› ./utils/updater.js                ➔ NEW: Recode-safe version checker, 3-way merge updater, smart `config.json`/`package.json` merger, parallel retry downloader, snapshot backup, and rollback engine.
+› ./utils/store.js                  ➔ Guarded SQLite `saveCreds()` against incomplete pairing credentials and added legacy QR session auto-migration.
+› ./utils/hotreload.js              ➔ Added `setSuspended()` pause/resume hook so multi-file updates never trigger premature mid-write restarts.
+› ./utils/logger.js                 ➔ Loaded terminal banner and connection status version dynamically from `package.json`.
+› ./plugins/owner/update.js         ➔ NEW: Owner command plugin (`update`, `cekversi`, `version`, `autoupdate`) for version checking, recode-safe updates, file locking, backups, and rollback.
+› README.md & CHANGELOG.md          ➔ Updated version banner, feature matrix, directory tree, config schema, command table, and appended v1.8.5 release notes.
+
+✧ Metadata ✧
+
+› Version : 1.8.5
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ de8a2e8)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

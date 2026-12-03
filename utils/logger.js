@@ -1,5 +1,16 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import { getContentType } from '@rexxhayanasi/elaina-baileys'
 import { detectViewOnce, getMessageContent } from './myfunction.js'
+
+function getAppVersion() {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'))
+    return String(pkg.version || '1.8.0').trim()
+  } catch {
+    return '1.8.0'
+  }
+}
 
 const c = {
   reset: '\x1b[0m',
@@ -36,9 +47,11 @@ export const logger = {
   },
 
   banner: () => {
+    const ver = `v${getAppVersion()}`
+    const titlePad = ' '.repeat(Math.max(1, 47 - ver.length))
     console.clear()
     console.log(`${c.gray}┌─────────────────────────────────────────────────────────────┐${c.reset}`)
-    console.log(`${c.gray}│${c.reset}  ${c.bold}${c.white}◈ habNoir${c.reset} ${c.dim}v1.5${c.reset}                                          ${c.gray}│${c.reset}`)
+    console.log(`${c.gray}│${c.reset}  ${c.bold}${c.white}◈ habNoir${c.reset} ${c.dim}${ver}${c.reset}${titlePad}${c.gray}│${c.reset}`)
     console.log(`${c.gray}│${c.reset}  ${c.cyan}✦ WhatsApp Multi-Device Autonomous Core Engine${c.reset}             ${c.gray}│${c.reset}`)
     console.log(`${c.gray}│${c.reset}  ${c.dim}Built on Elaina-Baileys Modernized Socket Architecture${c.reset}     ${c.gray}│${c.reset}`)
     console.log(`${c.gray}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)
@@ -57,9 +70,11 @@ export const logger = {
   },
 
   connected: (botJid) => {
+    const clientLabel = `habNoir v${getAppVersion()}`
+    const clientPad = ' '.repeat(Math.max(1, 50 - clientLabel.length))
     console.log(`\n${c.gray}┌─────────────────────────────────────────────────────────────┐${c.reset}`)
     console.log(`${c.gray}│${c.reset}  ${c.bold}${c.green}[+]  STATUS : CONNECTED${c.reset}                                    ${c.gray}│${c.reset}`)
-    console.log(`${c.gray}│${c.reset}  Client : ${c.white}habNoir v1.5${c.reset}                                        ${c.gray}│${c.reset}`)
+    console.log(`${c.gray}│${c.reset}  Client : ${c.white}${clientLabel}${c.reset}${clientPad}${c.gray}│${c.reset}`)
     console.log(`${c.gray}│${c.reset}  ID     : ${c.cyan}${botJid}${c.reset}${' '.repeat(Math.max(0, 50 - botJid.length))} ${c.gray}│${c.reset}`)
     console.log(`${c.gray}│${c.reset}  Core   : ${c.dim}Socket active & dispatching event payloads${c.reset}          ${c.gray}│${c.reset}`)
     console.log(`${c.gray}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)

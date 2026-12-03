@@ -5,6 +5,7 @@ import {
   useSqliteAuthState,
   jidNormalizedUser
 } from '@rexxhayanasi/elaina-baileys'
+import { canPersistAuthCreds, migrateLegacyAuthCreds } from './pairingGuard.js'
 
 // ─── ENSURE TARGET DIRECTORY EXISTS ──────────────────────────────────────────
 const DB_DIR = './database/session'
@@ -580,9 +581,25 @@ export const store = {
   markMessageProcessed,
   pruneProcessedMessages,
 
-  // 1. Session Storage via Elaina-Baileys built-in SQLite engine
+  // 1. Session Storage via Elaina-Baileys built-in SQLite engine (hardened against incomplete pairing writes)
   getAuthState: async () => {
-    return await useSqliteAuthState({ database: db })
+    const auth = await useSqliteAuthState({ database: db })
+    if (migrateLegacyAuthCreds(auth.state.creds)) {
+      try {
+        await auth.saveCreds()
+      } catch {}
+    }
+    const rawSaveCreds = auth.saveCreds
+    return {
+      ...auth,
+      saveCreds: async () => {
+        // Never persist half-paired credentials (me.id set while registered=false and account missing).
+        if (!canPersistAuthCreds(auth.state.creds)) {
+          return
+        }
+        return await rawSaveCreds()
+      }
+    }
   },
 
   // Auto-prune expired messages safely WITHOUT touching live Signal pre-keys.

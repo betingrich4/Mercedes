@@ -115,6 +115,7 @@ export function startHotReloader({
   let coreRestartTimer = null
   let coreRestartScheduled = false
   let pendingCoreFiles = new Set()
+  let suspended = false
 
   const handlePluginChange = async (absPath, relPath) => {
     const mapKey = normalizePluginKey(absPath)
@@ -217,6 +218,7 @@ export function startHotReloader({
   }
 
   const onFsEvent = (_eventType, rawFullPath) => {
+    if (suspended) return
     const absPath = path.resolve(rawFullPath)
     const relPath = path.relative(rootDir, absPath)
     if (isIgnoredPath(relPath)) return
@@ -256,12 +258,27 @@ export function startHotReloader({
   const stopWatchers = watchRecursive(rootDir, onFsEvent)
   logger.info('Hot Reload watcher active (plugins, handler, config, utils, index.js).')
 
-  return () => {
+  const stop = () => {
     stopWatchers()
     for (const timer of debounceTimers.values()) clearTimeout(timer)
     debounceTimers.clear()
     if (coreRestartTimer) clearTimeout(coreRestartTimer)
   }
+
+  stop.setSuspended = (flag) => {
+    suspended = Boolean(flag)
+    if (suspended) {
+      for (const timer of debounceTimers.values()) clearTimeout(timer)
+      debounceTimers.clear()
+      if (coreRestartTimer) {
+        clearTimeout(coreRestartTimer)
+        coreRestartTimer = null
+      }
+      pendingCoreFiles = new Set()
+    }
+  }
+
+  return stop
 }
 
 export default {

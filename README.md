@@ -2,7 +2,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v1.8.0                                           │
+│  Marimo ── v1.8.5                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
 │  Built on Elaina-Baileys Modernized Socket Architecture     │
 └─────────────────────────────────────────────────────────────┘
@@ -26,7 +26,8 @@ Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top
 
 | Feature | Technical Description |
 |---|---|
-| Dual Connection Gateway | Supports 8-character pairing codes with international number validation and terminal-rendered QR codes. |
+| Dual Connection Gateway | Supports 8-character pairing codes (hardened with handshake-ready triggering, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and terminal-rendered QR codes. |
+| Recode-Safe Version Checker & Auto-Updater (`!update`) | Checks GitHub releases on startup and periodically, detects locally recoded files via Git blob SHA-1 (Git & non-Git ZIP installs), supports `safe`, `merge` (3-way), and `core` strategies, smart-merges `config.json` & `package.json`, locks custom paths via `ignoreFiles`/`.updateignore`, validates syntax with `node --check`, and creates automatic rollback snapshots (`.marimo-backups/`). |
 | Automatic Hot Reload | Built-in foreground supervisor + recursive watcher (`utils/hotreload.js`) reloads `plugins/**`, `handler.js`, and `config.json` live with zero disconnect, and gracefully restarts on core `index.js` / `utils/**` edits after `node --check`. |
 | Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), and in-flight deduplicated group metadata caching. |
 | Anti-500 & Offline-Sync Hardened SQLite WAL Store | Persists session keys (without pruning live pre-keys), contacts, LID mappings, groups, users, view-once snapshots, call logs, and blacklists via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, multi-batch `offline_batch` catch-up draining (`utils/offlineSync.js`), top-level `<status>` stanza ACKing, and single-socket exponential backoff reconnect. |
@@ -64,7 +65,9 @@ marimo/
 │   ├── accessManager.js       # Unified PN↔LID identity, duration/target validator & incoming access gate
 │   ├── calldebug.js           # Raw CB:call forensic interceptor, binary IP decoder & single post-call reporter
 │   ├── offlineSync.js         # Multi-batch offline_batch drainer & top-level <status> ACK resilience guard
-│   ├── hotreload.js           # Automatic file watcher (instant reload + safe core restart)
+│   ├── pairingGuard.js        # Pairing code stanza guard & incomplete-pairing auth integrity helpers
+│   ├── updater.js             # Recode-safe version checker, 3-way updater, smart config/pkg merger & rollback engine
+│   ├── hotreload.js           # Automatic file watcher (instant reload + safe core restart + updater suspend hook)
 │   ├── logger.js              # Structured terminal logger & event inspector
 │   ├── errorHandler.js        # Centralized fault trap & non-blocking ⌛ → ✔️ / ✖️ lifecycle
 │   ├── store.js               # Tuned SQLite WAL store (auth, contacts/usernames, groups, chats, users, bans, call_logs)
@@ -75,7 +78,7 @@ marimo/
     ├── downloader/            # TikTok (!tt) & Instagram (!ig) HD + MP3 downloaders
     ├── fun/                   # Brat, Brat2 (animated), BratG, FakeXNXX
     ├── general/               # Menu & System Stats / Ping
-    ├── owner/                 # User & Chat Management (!user, !chat), Blacklist suite, Call Debug, Push Channel, CRM Suite
+    ├── owner/                 # Base Updater (!update), User & Chat Management (!user, !chat), Blacklist suite, Call Debug, Push Channel, CRM Suite
     ├── tools/                 # Gempa (BMKG), LivePhoto, RVO, Sticker, Sticker Audio, CRM Relay
     └── user/                  # Private-chat Member Registration (!register)
 ```
@@ -126,7 +129,7 @@ Edit `config.json` to match your setup:
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.8.0",
+  "botVersion": "1.8.5",
   "ownerNumbers": [
     "628138174768"
   ],
@@ -137,6 +140,18 @@ Edit `config.json` to match your setup:
   "channelID": "120363429995207955@newsletter",
   "callDebug": false,
   "defaultGroupBlacklist": true,
+  "autoUpdate": {
+    "enabled": true,
+    "autoApply": false,
+    "mode": "safe",
+    "repo": "habNoir/marimo",
+    "branch": "main",
+    "checkIntervalHours": 6,
+    "notifyOwner": true,
+    "ignoreFiles": [
+      "config.json"
+    ]
+  },
   "prefix": {
     "multi": false,
     "single": "!",
@@ -165,6 +180,7 @@ Edit `config.json` to match your setup:
 | `channelID` | WhatsApp Channel JID used for newsletter attribution headers |
 | `callDebug` | `true` enables post-call forensic reports to self-chat (default `false`, toggle via `!calldebug on/off`) |
 | `defaultGroupBlacklist` | `true` blocks all groups by default for non-owners until whitelisted via `!unblacklist` or `!chat allow` (default `true`, toggle via `!chat defaultbl on/off`) |
+| `autoUpdate` | Base version checker & recode-safe updater settings (`enabled`, `autoApply`, `mode`: `safe`/`merge`/`core`, `repo`, `branch`, `checkIntervalHours`, `notifyOwner`, `ignoreFiles`) |
 | `prefix.multi` | `true` enables all prefixes in `prefix.list`; `false` uses only `prefix.single` |
 | `messages.permission` | Standardized permission & registration notices |
 
@@ -214,6 +230,7 @@ While running, saving any file under `plugins/`, `handler.js`, `config.json`, `u
 | `user` / `usermanage` / `listuser` / `unreg` | owner | Manajemen pengguna terpadu (`list`, `cari`, `info`, `add`/`edit`, `unreg`, `resetwarn`, `blacklist`/`unblacklist`) | Owner Only |
 | `chat` / `chatmanage` / `listchat` | owner | Manajemen chat & grup terpadu (`list`, `cari`, `info`, `allow`, `defaultbl`, `mute`/`unmute`, `bypass`, `blacklist`, `sync`) | Owner Only |
 | `calldebug` / `cdebug` / `callinfo` / `lastcall` | owner | Kontrol Call Debug (`on`/`off`/`status`), riwayat panggilan (`last`), detail, dan stanza XML mentah (`raw`) | Owner Only |
+| `update` / `cekversi` / `version` / `autoupdate` | owner | Cek versi base, terapkan pembaruan aman anti-timpa recode (`safe`/`merge`/`core`), kelola `ignoreFiles`, backup & `rollback` | Owner Only |
 | `crm` / `crm2` / `insp` / `adn` / `relay` / `lastchat` / `fn` / `proto` | owner | CRM Debug Suite untuk inspeksi Protobuf, stanza XML, dan riwayat SQLite | Owner Only |
 
 ## Plugin Specification

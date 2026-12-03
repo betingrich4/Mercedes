@@ -109,6 +109,8 @@ async function startWorker() {
     hotreloadMod,
     calldebugMod,
     offlineSyncMod,
+    pairingGuardMod,
+    updaterMod,
     ffmpegMod,
     ffmpegPathMod
   ] = await Promise.all([
@@ -124,6 +126,8 @@ async function startWorker() {
     import('./utils/hotreload.js'),
     import('./utils/calldebug.js'),
     import('./utils/offlineSync.js'),
+    import('./utils/pairingGuard.js'),
+    import('./utils/updater.js'),
     import('fluent-ffmpeg'),
     import('ffmpeg-static')
   ])
@@ -146,8 +150,12 @@ async function startWorker() {
   const { startHotReloader, normalizePluginKey } = hotreloadMod
   const { bindCallDebugger } = calldebugMod
   const { bindOfflineSyncGuard } = offlineSyncMod
+  const { bindPairingCodeGuard, isAuthCredsComplete, isIncompletePairingCreds } = pairingGuardMod
+  const { registerUpdaterRuntimeHooks, startUpdateWatcher } = updaterMod
   const ffmpeg = ffmpegMod.default
   const ffmpegPath = ffmpegPathMod.default
+
+  const BROWSER_CONFIG = ['Mac OS', 'Chrome', '14.4.1']
 
   // Hot-swappable handler references (updated in-process whenever handler.js changes)
   let activeHandleMessages = handlerMod.handleMessages
@@ -176,6 +184,7 @@ async function startWorker() {
   let pairingCodeRequested = false
   let gempaWatcherInterval = null
   let stopHotReloader = null
+  let stopUpdateWatcher = null
   const backgroundIntervals = []
 
   // ─── RECURSIVE PLUGIN LOADER ────────────────────────────────────────────────
@@ -279,6 +288,9 @@ async function startWorker() {
   function teardownSocket(sock) {
     if (!sock) return
     try {
+      sock.__pairingGuardCleanup?.()
+    } catch {}
+    try {
       sock.__offlineSyncCleanup?.()
     } catch {}
     try {
@@ -297,6 +309,11 @@ async function startWorker() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer)
       reconnectTimer = null
+    }
+    if (stopUpdateWatcher) {
+      try {
+        stopUpdateWatcher()
+      } catch {}
     }
     if (stopHotReloader) {
       try {
@@ -341,7 +358,7 @@ async function startWorker() {
         keys: makeCacheableSignalKeyStore(state.keys, pinoLogger)
       },
       logger: pinoLogger,
-      browser: ['Mac OS', 'Chrome', '14.4.1'],
+      browser: BROWSER_CONFIG,
       markOnlineOnConnect: true,
       generateHighQualityLinkPreview: true,
       linkPreviewImageThumbnailWidth: 640,
@@ -370,8 +387,17 @@ async function startWorker() {
 
     activeSock = sock
 
-    // Fix upstream Baileys >100 offline_batch stall and un-acked top-level <status> stanzas
+    // Fix upstream Baileys >100 offline_batch stall, un-acked <status> stanzas, and 9f318cd pairing code bug
     sock.__offlineSyncCleanup = bindOfflineSyncGuard(sock).cleanup
+    const pairingGuard = bindPairingCodeGuard(sock, { browser: BROWSER_CONFIG, logger })
+    let pairingFallbackTimer = null
+    sock.__pairingGuardCleanup = () => {
+      if (pairingFallbackTimer) {
+        clearTimeout(pairingFallbackTimer)
+        pairingFallbackTimer = null
+      }
+      pairingGuard.cleanup()
+    }
 
     // Serialize creds.update persistence so rapid pre-key/session mutations never race.
     sock.ev.on('creds.update', () => {
@@ -386,29 +412,62 @@ async function startWorker() {
     getViewOnceExtractor(sock)
     bindCallDebugger(sock)
 
-    if (!state.creds.registered && authMethod === '1' && !pairingCodeRequested) {
+    let pairingIssuedThisSocket = false
+    const triggerPairingCodeRequest = async () => {
+      if (
+        connSeq !== activeConnSeq ||
+        isGracefulShutdown ||
+        pairingIssuedThisSocket ||
+        pairingCodeRequested ||
+        isAuthCredsComplete(state.creds) ||
+        authMethod !== '1' ||
+        !phoneNumber
+      ) {
+        return
+      }
+      if (pairingFallbackTimer) {
+        clearTimeout(pairingFallbackTimer)
+        pairingFallbackTimer = null
+      }
+      pairingIssuedThisSocket = true
       pairingCodeRequested = true
-      setTimeout(async () => {
+      try {
+        const code = await sock.requestPairingCode(phoneNumber)
         if (connSeq !== activeConnSeq || isGracefulShutdown) return
-        try {
-          const code = await sock.requestPairingCode(phoneNumber)
-          logger.pairingCode(phoneNumber, code)
-        } catch (err) {
-          logger.failed(`Failed to generate pairing code: ${err.message}`)
-          pairingCodeRequested = false
+        logger.pairingCode(phoneNumber, code)
+      } catch (err) {
+        pairingIssuedThisSocket = false
+        pairingCodeRequested = false
+        if (connSeq === activeConnSeq && !isGracefulShutdown) {
+          logger.failed(`Failed to generate pairing code: ${err?.message || err}`)
         }
-      }, 3000)
+      }
+    }
+
+    // Fallback in case the socket completes handshake without emitting a qr frame first.
+    if (!isAuthCredsComplete(state.creds) && authMethod === '1' && phoneNumber) {
+      pairingFallbackTimer = setTimeout(() => {
+        pairingFallbackTimer = null
+        if (sock.ws?.isOpen) {
+          void triggerPairingCodeRequest()
+        }
+      }, 10000)
+      pairingFallbackTimer.unref?.()
     }
 
     sock.ev.on('connection.update', async (update) => {
       if (connSeq !== activeConnSeq) return
       const { connection, lastDisconnect, qr } = update
 
-      if (qr && authMethod === '2' && !state.creds.registered) {
-        logger.info('Scan visual QR matrix below:')
-        console.log('')
-        qrcode.generate(qr, { small: true })
-        console.log('\n  Open WhatsApp ❯ Linked Devices ❯ Link a Device\n')
+      if (qr && !isAuthCredsComplete(state.creds)) {
+        if (authMethod === '1' && phoneNumber) {
+          void triggerPairingCodeRequest()
+        } else if (authMethod === '2') {
+          logger.info('Scan visual QR matrix below:')
+          console.log('')
+          qrcode.generate(qr, { small: true })
+          console.log('\n  Open WhatsApp ❯ Linked Devices ❯ Link a Device\n')
+        }
       }
 
       if (connection === 'connecting') {
@@ -459,6 +518,9 @@ async function startWorker() {
 
         teardownSocket(sock)
         if (activeSock === sock) activeSock = null
+        if (!isAuthCredsComplete(state.creds)) {
+          pairingCodeRequested = false
+        }
 
         const isRestartRequired = statusCode === DisconnectReason.restartRequired
         reconnectAttempt++
@@ -557,6 +619,12 @@ async function startWorker() {
     }
   })
 
+  registerUpdaterRuntimeHooks({
+    setHotReloadSuspended: (flag) => stopHotReloader?.setSuspended?.(flag),
+    requestCoreRestart: () => gracefulShutdown(HOT_RESTART_EXIT_CODE)
+  })
+  stopUpdateWatcher = startUpdateWatcher({ getSock: () => activeSock })
+
   // Periodically prune view-once cache, expired blacklists/mutes, old messages, and old processed IDs
   backgroundIntervals.push(
     setInterval(() => {
@@ -571,13 +639,19 @@ async function startWorker() {
     }, 60 * 60 * 1000)
   )
 
-  const { state, saveCreds, clearAuth } = await store.getAuthState()
+  let auth = await store.getAuthState()
+  if (isIncompletePairingCreds(auth.state.creds)) {
+    logger.warn('Detected incomplete half-paired session credentials in SQLite. Clearing stale auth state...')
+    await auth.clearAuth()
+    auth = await store.getAuthState()
+  }
+  const { state, saveCreds, clearAuth } = auth
   await store.pruneSessionKeys().catch(() => {})
 
   let authMethod = null
   let phoneNumber = ''
 
-  const isAlreadyRegistered = Boolean(state.creds.registered || state.creds.me?.id)
+  const isAlreadyRegistered = isAuthCredsComplete(state.creds)
 
   if (!isAlreadyRegistered) {
     logger.info('Authentication credentials required.')
