@@ -295,6 +295,7 @@ export default handler
 
 - **Allah SWT**, for making the development of this project possible
 - **My parents**, for their endless support and prayers
+- **Elen**, for her constant love, support, and encouragement
 - **AI**, for assisting with development and documentation
 - **[elaina-baileys](https://github.com/rexxzyid/elaina-baileys)**, the library this project is built on
 - **My friends**, for their support, ideas, and encouragement
