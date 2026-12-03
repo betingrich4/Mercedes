@@ -318,11 +318,11 @@ export async function getLocalGitState(rootDir = process.cwd()) {
   }
 }
 
-async function fetchWithRetry(url, init, parseAs = 'json', attempts = 3) {
+async function fetchWithRetry(url, init, parseAs = 'json', attempts = 3, timeoutMs = FETCH_TIMEOUT_MS) {
   let lastErr = null
   for (let i = 0; i < attempts; i++) {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const res = await fetch(url, { ...init, signal: controller.signal })
       if (!res.ok) {
@@ -345,7 +345,7 @@ async function fetchWithRetry(url, init, parseAs = 'json', attempts = 3) {
         throw err
       }
       lastErr = err?.name === 'AbortError'
-        ? new Error(`Koneksi ke GitHub timeout (${Math.round(FETCH_TIMEOUT_MS / 1000)} detik).`)
+        ? new Error(`Koneksi ke GitHub timeout (${Math.round(timeoutMs / 1000)} detik).`)
         : err
     } finally {
       clearTimeout(timer)
@@ -357,7 +357,7 @@ async function fetchWithRetry(url, init, parseAs = 'json', attempts = 3) {
   throw lastErr || new Error('Gagal menghubungi server GitHub.')
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, opts = {}) {
   return await fetchWithRetry(
     url,
     {
@@ -367,22 +367,25 @@ async function fetchJson(url) {
       }
     },
     'json',
-    3
+    opts.attempts ?? 3,
+    opts.timeoutMs ?? FETCH_TIMEOUT_MS
   )
 }
 
-async function fetchBufferRaw(url) {
+async function fetchBufferRaw(url, opts = {}) {
   return await fetchWithRetry(
     url,
     { headers: { 'User-Agent': 'Marimo-Base-Updater' } },
     'buffer',
-    3
+    opts.attempts ?? 3,
+    opts.timeoutMs ?? FETCH_TIMEOUT_MS
   )
 }
 
-async function fetchRemoteTreeMap(repo, ref) {
+async function fetchRemoteTreeMap(repo, ref, opts = {}) {
   const treeRes = await fetchJson(
-    `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`
+    `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(ref)}?recursive=1`,
+    opts
   )
   const map = new Map()
   for (const item of treeRes?.tree || []) {
@@ -559,6 +562,10 @@ export async function checkForUpdates(options = {}) {
   const force = Boolean(options.force)
   const cfg = getUpdateConfig(rootDir)
   const effectiveMode = VALID_MODES.has(options.mode) ? options.mode : cfg.mode
+  const netOpts = {
+    attempts: Number.isInteger(options.attempts) && options.attempts >= 1 ? options.attempts : 3,
+    timeoutMs: Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : FETCH_TIMEOUT_MS
+  }
 
   if (!force && cachedCheck && Date.now() - cachedCheckAt < CHECK_CACHE_TTL_MS && cachedCheck.mode === effectiveMode) {
     return cachedCheck
@@ -571,8 +578,8 @@ export async function checkForUpdates(options = {}) {
 
   const localCommit = manifest?.baseCommit || gitState.headSha || null
   const [branchCommit, remotePkgRaw] = await Promise.all([
-    fetchJson(`https://api.github.com/repos/${cfg.repo}/commits/${encodeURIComponent(cfg.branch)}`),
-    fetchBufferRaw(`https://raw.githubusercontent.com/${cfg.repo}/${encodeURIComponent(cfg.branch)}/package.json`)
+    fetchJson(`https://api.github.com/repos/${cfg.repo}/commits/${encodeURIComponent(cfg.branch)}`, netOpts),
+    fetchBufferRaw(`https://raw.githubusercontent.com/${cfg.repo}/${encodeURIComponent(cfg.branch)}/package.json`, netOpts)
   ])
 
   const remoteCommit = branchCommit?.sha || null
@@ -591,7 +598,8 @@ export async function checkForUpdates(options = {}) {
   if (localCommit && remoteCommit && localCommit !== remoteCommit) {
     try {
       const cmp = await fetchJson(
-        `https://api.github.com/repos/${cfg.repo}/compare/${encodeURIComponent(localCommit)}...${encodeURIComponent(remoteCommit)}`
+        `https://api.github.com/repos/${cfg.repo}/compare/${encodeURIComponent(localCommit)}...${encodeURIComponent(remoteCommit)}`,
+        netOpts
       )
       compareStatus = cmp?.status || null
       // If user made local commits on their own fork, GitHub reports `diverged` and provides merge_base_commit!
@@ -618,7 +626,8 @@ export async function checkForUpdates(options = {}) {
           if (mb.ok && /^[0-9a-f]{40}$/i.test(mb.stdout)) {
             try {
               const cmp = await fetchJson(
-                `https://api.github.com/repos/${cfg.repo}/compare/${encodeURIComponent(mb.stdout)}...${encodeURIComponent(remoteCommit)}`
+                `https://api.github.com/repos/${cfg.repo}/compare/${encodeURIComponent(mb.stdout)}...${encodeURIComponent(remoteCommit)}`,
+                netOpts
               )
               baseCommitForDiff = cmp?.merge_base_commit?.sha || mb.stdout
               compareStatus = cmp?.status || null
@@ -640,11 +649,11 @@ export async function checkForUpdates(options = {}) {
     }
   }
 
-  const remoteTreeMap = await fetchRemoteTreeMap(cfg.repo, remoteCommit)
+  const remoteTreeMap = await fetchRemoteTreeMap(cfg.repo, remoteCommit, netOpts)
   let baseTreeMap = null
   if (baseCommitForDiff && baseCommitForDiff !== remoteCommit) {
     try {
-      baseTreeMap = await fetchRemoteTreeMap(cfg.repo, baseCommitForDiff)
+      baseTreeMap = await fetchRemoteTreeMap(cfg.repo, baseCommitForDiff, netOpts)
     } catch {
       baseTreeMap = null
     }
@@ -1263,32 +1272,140 @@ export function scheduleGracefulRestart(delayMs = 1800) {
   return true
 }
 
+async function sendOwnerUpdateMessage(getSock, text) {
+  const sock = typeof getSock === 'function' ? getSock() : null
+  if (!sock?.user?.id) return false
+  const cfg = getConfig()
+  const owners = Array.isArray(cfg?.ownerNumbers) ? cfg.ownerNumbers : []
+  if (owners.length === 0) return false
+  let sent = false
+  for (const raw of owners) {
+    const digits = String(raw || '').replace(/[^0-9]/g, '')
+    if (!digits) continue
+    try {
+      await sock.sendMessage(`${digits}@s.whatsapp.net`, { text })
+      sent = true
+    } catch {}
+  }
+  return sent
+}
+
+function buildUpdateAvailableOwnerText(info, cfg) {
+  const prefix = getConfig()?.prefix?.single || '!'
+  const commitLines = info.commitsAhead
+    .slice(0, 5)
+    .map((c) => `- \`${c.sha}\` ${c.message}`)
+    .join('\n')
+  return (
+    `*Pembaruan Base Tersedia*\n\n` +
+    `- Versi Lokal : \`v${info.localVersion}\` (\`${info.localCommitShort}\`)\n` +
+    `- Versi Terbaru : \`v${info.remoteVersion}\` (\`${info.remoteCommitShort}\`)\n` +
+    `- Mode Aktif : \`${cfg.mode}\`\n` +
+    `- Aman Diperbarui : \`${info.plan.safeUpdate.length + info.plan.newFiles.length}\` berkas\n` +
+    `- Recode Terdeteksi : \`${info.plan.recodedConflicts.length}\` berkas (akan dilindungi)\n` +
+    (commitLines ? `\n*Perubahan Terbaru:*\n${commitLines}\n` : '') +
+    `\n*Perintah:*\n` +
+    `- Cek detail : \`${prefix}update check\`\n` +
+    `- Terapkan aman : \`${prefix}update apply\``
+  )
+}
+
 /**
- * Starts startup + periodic version check watcher.
- * Safe by default: notifies console + owner WhatsApp once per release, and only
- * auto-applies when `config.json -> autoUpdate.autoApply === true`.
+ * Runs a blocking startup version check BEFORE showing authentication / pairing prompts.
+ * Uses a fast fail-safe timeout (8s, 1 attempt) so offline boots never stall.
+ * If `autoApply: true` updates core files, triggers a graceful restart immediately so
+ * authentication proceeds on the updated runtime.
  */
-export function startUpdateWatcher({ getSock, rootDir = process.cwd() } = {}) {
+export async function runStartupVersionCheck({ rootDir = process.cwd(), timeoutMs = 8000 } = {}) {
+  const cfg = getUpdateConfig(rootDir)
+  if (!cfg.enabled) {
+    return { checked: false, hasUpdate: false, restarting: false, info: null }
+  }
+
+  logger.process('Checking base version against upstream repository...')
+  try {
+    const info = await checkForUpdates({
+      force: true,
+      mode: cfg.mode,
+      rootDir,
+      attempts: 1,
+      timeoutMs
+    })
+
+    if (!info.hasUpdate) {
+      logger.success(
+        `Version Check ➜ Marimo v${info.localVersion} (${info.localCommitShort}) is up to date.\n`
+      )
+      return { checked: true, hasUpdate: false, restarting: false, info }
+    }
+
+    const recodeNote = info.plan.recodedConflicts.length > 0
+      ? ` (${info.plan.recodedConflicts.length} recoded file(s) protected)`
+      : ''
+    logger.warn(
+      `Update Available ➜ v${info.localVersion} (${info.localCommitShort}) -> v${info.remoteVersion} (${info.remoteCommitShort})${recodeNote}`
+    )
+
+    if (cfg.autoApply) {
+      logger.process(`Auto-Update (${cfg.mode} mode) ➜ Applying safe update before authentication...`)
+      const res = await applyUpdate({ mode: cfg.mode, rootDir })
+      if (res.applied) {
+        logger.success(
+          `Auto-Update complete: v${res.fromVersion} -> v${res.toVersion} ` +
+            `(updated=${res.updatedFiles.length}, merged=${res.mergedFiles.length}, added=${res.addedFiles.length}, protected=${res.skippedRecoded.length})`
+        )
+        if (res.needsRestart && typeof runtimeHooks.requestCoreRestart === 'function') {
+          logger.process('Restarting cleanly onto updated runtime before authentication...')
+          await runtimeHooks.requestCoreRestart()
+          return { checked: true, hasUpdate: true, restarting: true, info, applied: res }
+        }
+        return { checked: true, hasUpdate: false, restarting: false, info, applied: res }
+      }
+    } else {
+      const prefix = getConfig()?.prefix?.single || '!'
+      logger.info(`Run "${prefix}update apply" after connecting to apply the safe update.\n`)
+    }
+
+    return { checked: true, hasUpdate: true, restarting: false, info }
+  } catch (err) {
+    logger.warn(`Version Check skipped (${err?.message || 'offline'}).\n`)
+    return { checked: false, hasUpdate: false, restarting: false, info: null, error: err }
+  }
+}
+
+/**
+ * Starts the periodic background version check watcher (plus deferred owner WhatsApp notification
+ * if the startup check detected an update before the socket was connected).
+ */
+export function startUpdateWatcher({
+  getSock,
+  rootDir = process.cwd(),
+  skipInitialCheck = false,
+  initialUpdateInfo = null
+} = {}) {
   let stopped = false
   let initialTimer = null
   let periodicInterval = null
+  let pendingStartupInfo = initialUpdateInfo?.hasUpdate ? initialUpdateInfo : null
 
-  const notifyOwners = async (text) => {
-    const sock = typeof getSock === 'function' ? getSock() : null
-    if (!sock?.user?.id) return false
-    const cfg = getConfig()
-    const owners = Array.isArray(cfg?.ownerNumbers) ? cfg.ownerNumbers : []
-    if (owners.length === 0) return false
-    let sent = false
-    for (const raw of owners) {
-      const digits = String(raw || '').replace(/[^0-9]/g, '')
-      if (!digits) continue
-      try {
-        await sock.sendMessage(`${digits}@s.whatsapp.net`, { text })
-        sent = true
-      } catch {}
+  const notifyOwners = (text) => sendOwnerUpdateMessage(getSock, text)
+
+  const notifyUpdateAvailableOnce = async (info, cfg) => {
+    if (!info?.hasUpdate || !cfg.notifyOwner) return false
+    const manifest = readManifest(rootDir) || {}
+    if (manifest.lastNotifiedCommit === info.remoteCommit) return false
+    const delivered = await notifyOwners(buildUpdateAvailableOwnerText(info, cfg))
+    if (delivered) {
+      writeManifest(
+        {
+          ...manifest,
+          lastNotifiedCommit: info.remoteCommit,
+          lastCheckedAt: Date.now()
+        },
+        rootDir
+      )
     }
-    return sent
+    return delivered
   }
 
   const runCheckCycle = async (trigger = 'scheduled') => {
@@ -1313,9 +1430,6 @@ export function startUpdateWatcher({ getSock, rootDir = process.cwd() } = {}) {
       logger.warn(
         `Update Available ➜ v${info.localVersion} (${info.localCommitShort}) -> v${info.remoteVersion} (${info.remoteCommitShort})${recodeNote}`
       )
-
-      const manifest = readManifest(rootDir) || {}
-      const alreadyNotified = manifest.lastNotifiedCommit === info.remoteCommit
 
       if (cfg.autoApply) {
         logger.process(`Auto-Update (${cfg.mode} mode) ➜ Applying safe update...`)
@@ -1353,36 +1467,7 @@ export function startUpdateWatcher({ getSock, rootDir = process.cwd() } = {}) {
         return
       }
 
-      if (cfg.notifyOwner && !alreadyNotified) {
-        const prefix = getConfig()?.prefix?.single || '!'
-        const commitLines = info.commitsAhead
-          .slice(0, 5)
-          .map((c) => `- \`${c.sha}\` ${c.message}`)
-          .join('\n')
-        const msg =
-          `*Pembaruan Base Tersedia*\n\n` +
-          `- Versi Lokal : \`v${info.localVersion}\` (\`${info.localCommitShort}\`)\n` +
-          `- Versi Terbaru : \`v${info.remoteVersion}\` (\`${info.remoteCommitShort}\`)\n` +
-          `- Mode Aktif : \`${cfg.mode}\`\n` +
-          `- Aman Diperbarui : \`${info.plan.safeUpdate.length + info.plan.newFiles.length}\` berkas\n` +
-          `- Recode Terdeteksi : \`${info.plan.recodedConflicts.length}\` berkas (akan dilindungi)\n` +
-          (commitLines ? `\n*Perubahan Terbaru:*\n${commitLines}\n` : '') +
-          `\n*Perintah:*\n` +
-          `- Cek detail : \`${prefix}update check\`\n` +
-          `- Terapkan aman : \`${prefix}update apply\``
-
-        const delivered = await notifyOwners(msg)
-        if (delivered) {
-          writeManifest(
-            {
-              ...manifest,
-              lastNotifiedCommit: info.remoteCommit,
-              lastCheckedAt: Date.now()
-            },
-            rootDir
-          )
-        }
-      }
+      await notifyUpdateAvailableOnce(info, cfg)
     } catch (err) {
       if (trigger === 'startup') {
         logger.warn(`Version Check skipped (${err?.message || 'offline'}).`)
@@ -1392,10 +1477,12 @@ export function startUpdateWatcher({ getSock, rootDir = process.cwd() } = {}) {
 
   const cfg = getUpdateConfig(rootDir)
   if (cfg.enabled) {
-    initialTimer = setTimeout(() => {
-      void runCheckCycle('startup')
-    }, 8000)
-    initialTimer.unref?.()
+    if (!skipInitialCheck) {
+      initialTimer = setTimeout(() => {
+        void runCheckCycle('startup')
+      }, 8000)
+      initialTimer.unref?.()
+    }
 
     const intervalMs = cfg.checkIntervalHours * 60 * 60 * 1000
     periodicInterval = setInterval(() => {
@@ -1404,9 +1491,20 @@ export function startUpdateWatcher({ getSock, rootDir = process.cwd() } = {}) {
     periodicInterval.unref?.()
   }
 
-  return () => {
+  const stop = () => {
     stopped = true
     if (initialTimer) clearTimeout(initialTimer)
     if (periodicInterval) clearInterval(periodicInterval)
   }
+
+  stop.onSocketConnected = () => {
+    if (stopped || !pendingStartupInfo) return
+    const info = pendingStartupInfo
+    pendingStartupInfo = null
+    const liveCfg = getUpdateConfig(rootDir)
+    if (!liveCfg.enabled || !liveCfg.notifyOwner) return
+    void notifyUpdateAvailableOnce(info, liveCfg).catch(() => {})
+  }
+
+  return stop
 }

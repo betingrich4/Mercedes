@@ -151,7 +151,7 @@ async function startWorker() {
   const { bindCallDebugger } = calldebugMod
   const { bindOfflineSyncGuard } = offlineSyncMod
   const { bindPairingCodeGuard, isAuthCredsComplete, isIncompletePairingCreds } = pairingGuardMod
-  const { registerUpdaterRuntimeHooks, startUpdateWatcher } = updaterMod
+  const { registerUpdaterRuntimeHooks, runStartupVersionCheck, startUpdateWatcher } = updaterMod
   const ffmpeg = ffmpegMod.default
   const ffmpegPath = ffmpegPathMod.default
 
@@ -489,6 +489,7 @@ async function startWorker() {
         store.pruneSessionKeys().catch(() => {})
         store.pruneProcessedMessages()
         startGempaWatcher()
+        stopUpdateWatcher?.onSocketConnected?.()
       }
 
       if (connection === 'close') {
@@ -623,7 +624,12 @@ async function startWorker() {
     setHotReloadSuspended: (flag) => stopHotReloader?.setSuspended?.(flag),
     requestCoreRestart: () => gracefulShutdown(HOT_RESTART_EXIT_CODE)
   })
-  stopUpdateWatcher = startUpdateWatcher({ getSock: () => activeSock })
+
+  // Complete base version check BEFORE prompting authentication method (Pairing Code / QR).
+  const startupVersionCheck = await runStartupVersionCheck()
+  if (startupVersionCheck?.restarting || isGracefulShutdown) {
+    return
+  }
 
   // Periodically prune view-once cache, expired blacklists/mutes, old messages, and old processed IDs
   backgroundIntervals.push(
@@ -680,6 +686,12 @@ async function startWorker() {
       logger.process('Negotiating pairing code allocation...\n')
     }
   }
+
+  stopUpdateWatcher = startUpdateWatcher({
+    getSock: () => activeSock,
+    skipInitialCheck: true,
+    initialUpdateInfo: startupVersionCheck?.info || null
+  })
 
   await connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber)
 }
