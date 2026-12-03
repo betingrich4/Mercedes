@@ -557,8 +557,13 @@ async function startWorker() {
     }
   })
 
-  // Periodically prune view-once cache, old messages, and old processed IDs (never deleting live pre-keys!)
-  backgroundIntervals.push(setInterval(pruneViewOnceCache, 15 * 60 * 1000))
+  // Periodically prune view-once cache, expired blacklists/mutes, old messages, and old processed IDs
+  backgroundIntervals.push(
+    setInterval(() => {
+      pruneViewOnceCache()
+      store.pruneExpiredAccessControls()
+    }, 15 * 60 * 1000)
+  )
   backgroundIntervals.push(
     setInterval(() => {
       store.pruneSessionKeys().catch(() => {})

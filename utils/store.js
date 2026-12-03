@@ -119,23 +119,73 @@ db.exec(`
     updatedAt INTEGER NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS chats (
+    jid TEXT PRIMARY KEY,
+    type TEXT NOT NULL DEFAULT 'private',
+    name TEXT,
+    muted INTEGER NOT NULL DEFAULT 0,
+    mutedUntil INTEGER NOT NULL DEFAULT 0,
+    muteReason TEXT,
+    bypassRegister INTEGER NOT NULL DEFAULT 0,
+    whitelisted INTEGER NOT NULL DEFAULT 0,
+    commandCount INTEGER NOT NULL DEFAULT 0,
+    lastActiveAt INTEGER,
+    updatedAt INTEGER
+  );
+
   CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id);
   CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
   CREATE INDEX IF NOT EXISTS idx_processed_at ON processed_messages(processedAt);
   CREATE INDEX IF NOT EXISTS idx_call_logs_created ON call_logs(createdAt);
+  CREATE INDEX IF NOT EXISTS idx_chats_type ON chats(type);
+  CREATE INDEX IF NOT EXISTS idx_chats_last_active ON chats(lastActiveAt);
+`)
+
+// Safe idempotent column migrations so existing SQLite databases upgrade with zero data loss.
+function ensureTableColumn(tableName, columnName, columnDef) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all()
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`)
+  }
+}
+
+ensureTableColumn('contacts', 'username', 'TEXT')
+ensureTableColumn('users', 'pn', 'TEXT')
+ensureTableColumn('users', 'lid', 'TEXT')
+ensureTableColumn('users', 'lastSeenAt', 'INTEGER')
+ensureTableColumn('users', 'commandCount', 'INTEGER NOT NULL DEFAULT 0')
+ensureTableColumn('users', 'updatedAt', 'INTEGER')
+
+ensureTableColumn('blacklist', 'altJid', 'TEXT')
+ensureTableColumn('blacklist', 'targetName', 'TEXT')
+ensureTableColumn('blacklist', 'blacklistedBy', 'TEXT')
+ensureTableColumn('blacklist', 'updatedAt', 'INTEGER')
+ensureTableColumn('chats', 'whitelisted', 'INTEGER NOT NULL DEFAULT 0')
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_contacts_username ON contacts(username);
+  CREATE INDEX IF NOT EXISTS idx_users_pn ON users(pn);
+  CREATE INDEX IF NOT EXISTS idx_users_lid ON users(lid);
+  CREATE INDEX IF NOT EXISTS idx_users_registered ON users(registeredAt);
+  CREATE INDEX IF NOT EXISTS idx_blacklist_alt ON blacklist(altJid);
+  CREATE INDEX IF NOT EXISTS idx_blacklist_type ON blacklist(type);
+  CREATE INDEX IF NOT EXISTS idx_blacklist_expires ON blacklist(expiresAt);
 `)
 
 // ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
 const stmts = {
   upsertContact: db.prepare(`
-    INSERT INTO contacts (jid, name, notify, phone, updatedAt)
-    VALUES (@jid, @name, @notify, @phone, @updatedAt)
+    INSERT INTO contacts (jid, name, notify, phone, username, updatedAt)
+    VALUES (@jid, @name, @notify, @phone, @username, @updatedAt)
     ON CONFLICT(jid) DO UPDATE SET
       name = coalesce(excluded.name, contacts.name),
       notify = coalesce(excluded.notify, contacts.notify),
       phone = coalesce(excluded.phone, contacts.phone),
+      username = coalesce(excluded.username, contacts.username),
       updatedAt = excluded.updatedAt
   `),
+  clearContactUsername: db.prepare(`UPDATE contacts SET username = NULL, updatedAt = ? WHERE jid = ?`),
+  getContactByUsername: db.prepare(`SELECT * FROM contacts WHERE lower(username) = lower(?) LIMIT 1`),
 
   upsertLid: db.prepare(`
     INSERT INTO lid_mappings (lid, pn, updatedAt)
@@ -169,42 +219,142 @@ const stmts = {
 
   getContact: db.prepare(`SELECT * FROM contacts WHERE jid = ? LIMIT 1`),
   getGroup: db.prepare(`SELECT * FROM groups WHERE id = ? LIMIT 1`),
+  listGroups: db.prepare(`SELECT * FROM groups ORDER BY updatedAt DESC`),
   getPnFromLid: db.prepare(`SELECT pn FROM lid_mappings WHERE lid = ? LIMIT 1`),
   getLidFromPn: db.prepare(`SELECT lid FROM lid_mappings WHERE pn = ? LIMIT 1`),
+  getLidMappingsCount: db.prepare(`SELECT COUNT(*) as count FROM lid_mappings`),
 
   registerUser: db.prepare(`
-    INSERT INTO users (jid, name, age, registeredAt, warnedAt)
-    VALUES (@jid, @name, @age, @registeredAt, @warnedAt)
+    INSERT INTO users (jid, pn, lid, name, age, registeredAt, warnedAt, lastSeenAt, commandCount, updatedAt)
+    VALUES (@jid, @pn, @lid, @name, @age, @registeredAt, @warnedAt, @lastSeenAt, @commandCount, @updatedAt)
     ON CONFLICT(jid) DO UPDATE SET
+      pn = coalesce(excluded.pn, users.pn),
+      lid = coalesce(excluded.lid, users.lid),
       name = excluded.name,
       age = excluded.age,
-      registeredAt = excluded.registeredAt
+      registeredAt = coalesce(users.registeredAt, excluded.registeredAt),
+      warnedAt = NULL,
+      lastSeenAt = coalesce(excluded.lastSeenAt, users.lastSeenAt),
+      updatedAt = excluded.updatedAt
   `),
 
+  touchUser: db.prepare(`
+    INSERT INTO users (jid, pn, lid, name, age, registeredAt, warnedAt, lastSeenAt, commandCount, updatedAt)
+    VALUES (@jid, @pn, @lid, NULL, NULL, NULL, NULL, @lastSeenAt, @cmdInc, @updatedAt)
+    ON CONFLICT(jid) DO UPDATE SET
+      pn = coalesce(excluded.pn, users.pn),
+      lid = coalesce(excluded.lid, users.lid),
+      lastSeenAt = excluded.lastSeenAt,
+      commandCount = users.commandCount + excluded.commandCount,
+      updatedAt = excluded.updatedAt
+  `),
+
+  getUserByAny: db.prepare(`
+    SELECT * FROM users
+    WHERE jid = ? OR pn = ? OR lid = ?
+    ORDER BY (registeredAt IS NOT NULL) DESC, coalesce(updatedAt, registeredAt, lastSeenAt, 0) DESC
+    LIMIT 1
+  `),
   getUser: db.prepare(`SELECT * FROM users WHERE jid = ? LIMIT 1`),
-  getUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users`),
+  listUsers: db.prepare(`
+    SELECT * FROM users
+    ORDER BY (registeredAt IS NOT NULL) DESC, coalesce(lastSeenAt, registeredAt, updatedAt, warnedAt, 0) DESC
+  `),
+  deleteUserByJid: db.prepare(`DELETE FROM users WHERE jid = ?`),
+  clearUserRegistration: db.prepare(`
+    UPDATE users SET name = NULL, age = NULL, registeredAt = NULL, warnedAt = NULL, updatedAt = ?
+    WHERE jid = ?
+  `),
+  clearUserWarning: db.prepare(`UPDATE users SET warnedAt = NULL, updatedAt = ? WHERE jid = ?`),
+  getRegisteredUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users WHERE registeredAt IS NOT NULL`),
+  getUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users WHERE registeredAt IS NOT NULL`),
+  getTotalTrackedUsersCount: db.prepare(`SELECT COUNT(*) as count FROM users`),
   setWarnedTime: db.prepare(`
-    INSERT INTO users (jid, name, age, registeredAt, warnedAt)
-    VALUES (?, NULL, NULL, NULL, ?)
-    ON CONFLICT(jid) DO UPDATE SET warnedAt = excluded.warnedAt
+    INSERT INTO users (jid, pn, lid, name, age, registeredAt, warnedAt, lastSeenAt, commandCount, updatedAt)
+    VALUES (@jid, @pn, @lid, NULL, NULL, NULL, @warnedAt, @now, 0, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      pn = coalesce(excluded.pn, users.pn),
+      lid = coalesce(excluded.lid, users.lid),
+      warnedAt = excluded.warnedAt,
+      updatedAt = excluded.updatedAt
   `),
 
   addBlacklist: db.prepare(`
-    INSERT INTO blacklist (targetJid, type, reason, blacklistedAt, expiresAt)
-    VALUES (@targetJid, @type, @reason, @blacklistedAt, @expiresAt)
+    INSERT INTO blacklist (targetJid, altJid, targetName, type, reason, blacklistedBy, blacklistedAt, expiresAt, updatedAt)
+    VALUES (@targetJid, @altJid, @targetName, @type, @reason, @blacklistedBy, @blacklistedAt, @expiresAt, @updatedAt)
     ON CONFLICT(targetJid) DO UPDATE SET
+      altJid = coalesce(excluded.altJid, blacklist.altJid),
+      targetName = coalesce(excluded.targetName, blacklist.targetName),
       type = excluded.type,
       reason = excluded.reason,
+      blacklistedBy = coalesce(excluded.blacklistedBy, blacklist.blacklistedBy),
       blacklistedAt = excluded.blacklistedAt,
-      expiresAt = excluded.expiresAt
+      expiresAt = excluded.expiresAt,
+      updatedAt = excluded.updatedAt
   `),
 
   removeBlacklist: db.prepare(`DELETE FROM blacklist WHERE targetJid = ?`),
+  removeBlacklistByAny: db.prepare(`DELETE FROM blacklist WHERE targetJid = ? OR altJid = ?`),
+  deleteExpiredBlacklists: db.prepare(`DELETE FROM blacklist WHERE expiresAt > 0 AND expiresAt <= ?`),
+  clearAllBlacklists: db.prepare(`DELETE FROM blacklist`),
+  clearBlacklistsByType: db.prepare(`DELETE FROM blacklist WHERE type = ?`),
   getBlacklist: db.prepare(`SELECT * FROM blacklist WHERE targetJid = ? LIMIT 1`),
+  getBlacklistByAny: db.prepare(`SELECT * FROM blacklist WHERE targetJid = ? OR altJid = ? LIMIT 1`),
   listBlacklists: db.prepare(`SELECT * FROM blacklist ORDER BY blacklistedAt DESC`),
-  getBlacklistCount: db.prepare(`SELECT COUNT(*) as count FROM blacklist`),
+  getBlacklistCount: db.prepare(`SELECT COUNT(*) as count FROM blacklist WHERE expiresAt = 0 OR expiresAt > ?`),
   getContactsCount: db.prepare(`SELECT COUNT(*) as count FROM contacts`),
   getGroupsCount: db.prepare(`SELECT COUNT(*) as count FROM groups`),
+
+  upsertChatActivity: db.prepare(`
+    INSERT INTO chats (jid, type, name, muted, mutedUntil, muteReason, bypassRegister, commandCount, lastActiveAt, updatedAt)
+    VALUES (@jid, @type, @name, 0, 0, NULL, 0, @cmdInc, @now, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      type = excluded.type,
+      name = coalesce(excluded.name, chats.name),
+      commandCount = chats.commandCount + excluded.commandCount,
+      lastActiveAt = excluded.lastActiveAt,
+      updatedAt = excluded.updatedAt
+  `),
+  setChatMute: db.prepare(`
+    INSERT INTO chats (jid, type, name, muted, mutedUntil, muteReason, bypassRegister, commandCount, lastActiveAt, updatedAt)
+    VALUES (@jid, @type, @name, @muted, @mutedUntil, @muteReason, 0, 0, @now, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      type = coalesce(excluded.type, chats.type),
+      name = coalesce(excluded.name, chats.name),
+      muted = excluded.muted,
+      mutedUntil = excluded.mutedUntil,
+      muteReason = excluded.muteReason,
+      updatedAt = excluded.updatedAt
+  `),
+  setChatBypassRegister: db.prepare(`
+    INSERT INTO chats (jid, type, name, muted, mutedUntil, muteReason, bypassRegister, whitelisted, commandCount, lastActiveAt, updatedAt)
+    VALUES (@jid, @type, @name, 0, 0, NULL, @bypassRegister, 0, 0, @now, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      type = coalesce(excluded.type, chats.type),
+      name = coalesce(excluded.name, chats.name),
+      bypassRegister = excluded.bypassRegister,
+      updatedAt = excluded.updatedAt
+  `),
+  setChatWhitelist: db.prepare(`
+    INSERT INTO chats (jid, type, name, muted, mutedUntil, muteReason, bypassRegister, whitelisted, commandCount, lastActiveAt, updatedAt)
+    VALUES (@jid, @type, @name, 0, 0, NULL, 0, @whitelisted, 0, @now, @now)
+    ON CONFLICT(jid) DO UPDATE SET
+      type = coalesce(excluded.type, chats.type),
+      name = coalesce(excluded.name, chats.name),
+      whitelisted = excluded.whitelisted,
+      updatedAt = excluded.updatedAt
+  `),
+  clearExpiredChatMutes: db.prepare(`
+    UPDATE chats SET muted = 0, mutedUntil = 0, muteReason = NULL, updatedAt = ?
+    WHERE muted = 1 AND mutedUntil > 0 AND mutedUntil <= ?
+  `),
+  getChat: db.prepare(`SELECT * FROM chats WHERE jid = ? LIMIT 1`),
+  listChats: db.prepare(`SELECT * FROM chats ORDER BY coalesce(lastActiveAt, updatedAt, 0) DESC`),
+  getChatsCount: db.prepare(`SELECT COUNT(*) as count FROM chats`),
+  getActiveMutedChatsCount: db.prepare(`
+    SELECT COUNT(*) as count FROM chats
+    WHERE muted = 1 AND (mutedUntil = 0 OR mutedUntil > ?)
+  `),
 
   upsertGempaSubscriber: db.prepare(`
     INSERT INTO gempa_subscribers (chatJid, enabled, updatedAt)
@@ -337,6 +487,91 @@ export function pruneProcessedMessages(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
   }
 }
 
+// ─── IDENTITY ALIAS HELPERS (PN ↔ LID UNIFICATION) ────────────────────────────
+function normalizeJidSafe(jid) {
+  if (!jid || typeof jid !== 'string') return ''
+  const trimmed = jid.trim()
+  if (!trimmed) return ''
+  try {
+    return jidNormalizedUser(trimmed)
+  } catch {
+    return trimmed
+  }
+}
+
+function saveLidPairInternal(jidA, jidB, now = Date.now()) {
+  const a = normalizeJidSafe(jidA)
+  const b = normalizeJidSafe(jidB)
+  if (!a || !b || a === b) return false
+  let lid = null
+  let pn = null
+  if (a.endsWith('@lid') && b.endsWith('@s.whatsapp.net')) {
+    lid = a
+    pn = b
+  } else if (b.endsWith('@lid') && a.endsWith('@s.whatsapp.net')) {
+    lid = b
+    pn = a
+  }
+  if (!lid || !pn) return false
+  try {
+    stmts.upsertLid.run({ lid, pn, updatedAt: now })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function collectIdentityAliases(jid, extraAlt = null) {
+  const set = new Set()
+  const queue = [normalizeJidSafe(jid), normalizeJidSafe(extraAlt)].filter(Boolean)
+
+  for (const item of queue) {
+    if (set.has(item)) continue
+    set.add(item)
+    if (item.endsWith('@lid')) {
+      const row = stmts.getPnFromLid.get(item)
+      if (row?.pn) set.add(normalizeJidSafe(row.pn))
+    } else if (item.endsWith('@s.whatsapp.net')) {
+      const row = stmts.getLidFromPn.get(item)
+      if (row?.lid) set.add(normalizeJidSafe(row.lid))
+    }
+  }
+
+  return [...set]
+}
+
+function splitPnLidFromAliases(aliases, fallbackPn = null, fallbackLid = null) {
+  let pn = normalizeJidSafe(fallbackPn) || null
+  let lid = normalizeJidSafe(fallbackLid) || null
+  for (const j of aliases) {
+    if (!pn && j.endsWith('@s.whatsapp.net')) pn = j
+    if (!lid && j.endsWith('@lid')) lid = j
+  }
+  return { pn, lid }
+}
+
+function findUserRowByAliases(aliases) {
+  for (const alias of aliases) {
+    const row = stmts.getUserByAny.get(alias, alias, alias)
+    if (row) return row
+  }
+  return null
+}
+
+function findBlacklistRowByAliases(aliases) {
+  const now = Date.now()
+  for (const alias of aliases) {
+    const row = stmts.getBlacklistByAny.get(alias, alias)
+    if (!row) continue
+    if (row.expiresAt > 0 && now >= row.expiresAt) {
+      stmts.removeBlacklist.run(row.targetJid)
+      continue
+    }
+    return row
+  }
+  return null
+}
+
 // ─── STORE CONTROLLER ─────────────────────────────────────────────────────────
 export const store = {
   db,
@@ -378,11 +613,15 @@ export const store = {
         for (const c of items) {
           const jid = jidNormalizedUser(c.id)
           const phone = jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0] : null
+          const cleanUsername = typeof c.username === 'string' && c.username.trim()
+            ? c.username.trim().replace(/^@+/, '')
+            : null
           stmts.upsertContact.run({
             jid,
             name: c.name || null,
             notify: c.notify || null,
             phone,
+            username: cleanUsername,
             updatedAt: now
           })
         }
@@ -394,13 +633,18 @@ export const store = {
       const now = Date.now()
       const tx = db.transaction((items) => {
         for (const c of items) {
+          if (!c?.id) continue
           const jid = jidNormalizedUser(c.id)
           const phone = jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0] : null
+          const cleanUsername = typeof c.username === 'string' && c.username.trim()
+            ? c.username.trim().replace(/^@+/, '')
+            : null
           stmts.upsertContact.run({
             jid,
             name: c.name || null,
             notify: c.notify || null,
             phone,
+            username: cleanUsername,
             updatedAt: now
           })
         }
@@ -408,18 +652,48 @@ export const store = {
       tx(updates)
     })
 
+    // Handle WhatsApp username change/delete notifications (elaina-baileys commit 269a149).
+    ev.on('username.update', (update) => {
+      if (!update?.id) return
+      const jid = normalizeJidSafe(update.id)
+      if (!jid) return
+      const now = Date.now()
+      if (update.operation === 'UsernameDeleteNotification' || update.username === null) {
+        stmts.clearContactUsername.run(now, jid)
+        return
+      }
+      if (typeof update.username === 'string' && update.username.trim()) {
+        const cleanUsername = update.username.trim().replace(/^@+/, '')
+        const phone = jid.endsWith('@s.whatsapp.net') ? jid.split('@')[0] : null
+        stmts.upsertContact.run({
+          jid,
+          name: update.displayName || null,
+          notify: null,
+          phone,
+          username: cleanUsername,
+          updatedAt: now
+        })
+      }
+    })
+
     ev.on('lid-mapping.update', ({ lid, pn }) => {
-      stmts.upsertLid.run({
-        lid: jidNormalizedUser(lid),
-        pn: jidNormalizedUser(pn),
-        updatedAt: Date.now()
-      })
+      saveLidPairInternal(lid, pn, Date.now())
     })
 
     ev.on('messages.upsert', ({ messages }) => {
       if (!Array.isArray(messages) || messages.length === 0) return
+      const now = Date.now()
       const tx = db.transaction((list) => {
         for (const m of list) {
+          // Continuously harvest PN <-> LID mappings carried on message keys.
+          if (m?.key) {
+            if (m.key.participant && m.key.participantAlt) {
+              saveLidPairInternal(m.key.participant, m.key.participantAlt, now)
+            }
+            if (m.key.remoteJid && m.key.remoteJidAlt) {
+              saveLidPairInternal(m.key.remoteJid, m.key.remoteJidAlt, now)
+            }
+          }
           if (!m.message) continue
           // Skip high-frequency protocol/reaction noise to cut SQLite WAL write load in half.
           const keys = Object.keys(m.message)
@@ -435,7 +709,7 @@ export const store = {
             participant: m.key.participant || null,
             fromMe: m.key.fromMe ? 1 : 0,
             message: JSON.stringify(m.message),
-            timestamp: Number(m.messageTimestamp || Math.floor(Date.now() / 1000))
+            timestamp: Number(m.messageTimestamp || Math.floor(now / 1000))
           })
         }
       })
@@ -451,6 +725,13 @@ export const store = {
             subject: g.subject || 'Unknown Group',
             metadata: JSON.stringify(g),
             updatedAt: now
+          })
+          stmts.upsertChatActivity.run({
+            jid: normalizeJidSafe(g.id),
+            type: 'group',
+            name: g.subject || null,
+            cmdInc: 0,
+            now
           })
         }
       })
@@ -470,11 +751,18 @@ export const store = {
           metadata: JSON.stringify(merged),
           updatedAt: now
         })
+        stmts.upsertChatActivity.run({
+          jid: normalizeJidSafe(g.id),
+          type: 'group',
+          name: merged.subject || null,
+          cmdInc: 0,
+          now
+        })
       }
     })
   },
 
-  // 3. Methods for reading data
+  // 3. Methods for reading data & identity unification
   loadMessage: async (remoteJid, id) => {
     try {
       const row = stmts.getMessage.get(remoteJid, id)
@@ -494,126 +782,691 @@ export const store = {
     }
   },
 
-  getName: (jid) => {
+  saveLidMapping: (lid, pn) => {
+    return saveLidPairInternal(lid, pn, Date.now())
+  },
+
+  getAllAliases: (jid, extraAlt = null) => {
+    return collectIdentityAliases(jid, extraAlt)
+  },
+
+  getName: (jid, extraAlt = null) => {
     if (!jid) return 'Anonymous'
-    const normalized = jidNormalizedUser(jid)
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    for (const alias of aliases) {
+      if (alias.endsWith('@g.us')) {
+        const g = stmts.getGroup.get(alias)
+        if (g?.subject && g.subject !== 'Unknown Group') return g.subject
+      }
+      const user = stmts.getUserByAny.get(alias, alias, alias)
+      if (user?.name) return user.name
+      const contact = stmts.getContact.get(alias)
+      if (contact?.name || contact?.notify) return contact.name || contact.notify
+    }
+    const normalized = normalizeJidSafe(jid)
     const contact = stmts.getContact.get(normalized)
     return contact?.name || contact?.notify || contact?.phone || 'Anonymous'
   },
 
+  getContact: (jid, extraAlt = null) => {
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    for (const alias of aliases) {
+      const row = stmts.getContact.get(alias)
+      if (row) return row
+    }
+    return null
+  },
+
+  getUsername: (jid, extraAlt = null) => {
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    for (const alias of aliases) {
+      const row = stmts.getContact.get(alias)
+      if (row?.username) return row.username
+    }
+    return null
+  },
+
+  findJidByUsername: (username) => {
+    const clean = String(username || '').trim().replace(/^@+/, '')
+    if (!clean) return null
+    const row = stmts.getContactByUsername.get(clean)
+    return row?.jid || null
+  },
+
   getPn: (lid) => {
-    const row = stmts.getPnFromLid.get(jidNormalizedUser(lid))
+    const norm = normalizeJidSafe(lid)
+    if (!norm) return null
+    const row = stmts.getPnFromLid.get(norm)
     return row?.pn || null
   },
 
   getLid: (pn) => {
-    const row = stmts.getLidFromPn.get(jidNormalizedUser(pn))
+    const norm = normalizeJidSafe(pn)
+    if (!norm) return null
+    const row = stmts.getLidFromPn.get(norm)
     return row?.lid || null
   },
 
+  getLidMappingsCount: () => {
+    return stmts.getLidMappingsCount.get()?.count || 0
+  },
+
   getGroupMetadata: (groupId) => {
-    const row = stmts.getGroup.get(groupId)
-    return row ? JSON.parse(row.metadata) : null
+    if (!groupId) return null
+    const row = stmts.getGroup.get(normalizeJidSafe(groupId))
+    if (!row?.metadata) return null
+    try {
+      return JSON.parse(row.metadata)
+    } catch {
+      return null
+    }
+  },
+
+  getGroupSubject: (groupId) => {
+    if (!groupId) return null
+    const row = stmts.getGroup.get(normalizeJidSafe(groupId))
+    return row?.subject && row.subject !== 'Unknown Group' ? row.subject : null
   },
 
   saveGroupMetadata: (groupId, metadata) => {
     if (!groupId || !metadata) return
+    const normId = normalizeJidSafe(groupId)
+    const now = Date.now()
     try {
       stmts.upsertGroup.run({
-        id: groupId,
+        id: normId,
         subject: metadata.subject || 'Unknown Group',
         metadata: JSON.stringify(metadata),
-        updatedAt: Date.now()
+        updatedAt: now
+      })
+      stmts.upsertChatActivity.run({
+        jid: normId,
+        type: 'group',
+        name: metadata.subject || null,
+        cmdInc: 0,
+        now
       })
     } catch {}
   },
 
-  // 4. User Management Methods
-  registerUser: (jid, name, age) => {
-    const normalized = jidNormalizedUser(jid)
+  // 4. User Management Methods (PN <-> LID alias-aware)
+  registerUser: (jid, name, age, extra = {}) => {
+    const now = Date.now()
+    const extraAlt = extra?.altJid || (extra?.pn && extra.pn !== jid ? extra.pn : extra?.lid) || null
+    if (extra?.pn && extra?.lid) saveLidPairInternal(extra.lid, extra.pn, now)
+
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const { pn, lid } = splitPnLidFromAliases(aliases, extra?.pn, extra?.lid)
+    const existing = findUserRowByAliases(aliases)
+    const canonicalJid = existing?.jid || pn || normalizeJidSafe(jid)
+
     stmts.registerUser.run({
-      jid: normalized,
+      jid: canonicalJid,
+      pn: pn || existing?.pn || null,
+      lid: lid || existing?.lid || null,
       name: name || 'User',
       age: Number(age) || 0,
-      registeredAt: Date.now(),
-      warnedAt: null
+      registeredAt: existing?.registeredAt || now,
+      warnedAt: null,
+      lastSeenAt: now,
+      commandCount: existing?.commandCount || 0,
+      updatedAt: now
     })
+    return stmts.getUser.get(canonicalJid) || null
   },
 
-  getUser: (jid) => {
+  unregisterUser: (jid, extraAlt = null) => {
+    if (!jid) return { removed: false, user: null }
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const existing = findUserRowByAliases(aliases)
+    if (!existing || !existing.registeredAt) {
+      return { removed: false, user: existing || null }
+    }
+    const now = Date.now()
+    const tx = db.transaction(() => {
+      for (const alias of aliases) {
+        const row = stmts.getUserByAny.get(alias, alias, alias)
+        if (row) stmts.clearUserRegistration.run(now, row.jid)
+      }
+      stmts.clearUserRegistration.run(now, existing.jid)
+    })
+    tx()
+    return { removed: true, user: existing }
+  },
+
+  touchUserActivity: (jid, { altJid = null, pn = null, lid = null, isCommand = false } = {}) => {
     if (!jid) return null
-    const normalized = jidNormalizedUser(jid)
-    return stmts.getUser.get(normalized) || null
+    const now = Date.now()
+    if (altJid) saveLidPairInternal(jid, altJid, now)
+    if (pn && lid) saveLidPairInternal(lid, pn, now)
+
+    const aliases = collectIdentityAliases(jid, altJid)
+    const resolved = splitPnLidFromAliases(aliases, pn, lid)
+    const existing = findUserRowByAliases(aliases)
+    const canonicalJid = existing?.jid || resolved.pn || normalizeJidSafe(jid)
+
+    stmts.touchUser.run({
+      jid: canonicalJid,
+      pn: resolved.pn || existing?.pn || null,
+      lid: resolved.lid || existing?.lid || null,
+      lastSeenAt: now,
+      cmdInc: isCommand ? 1 : 0,
+      updatedAt: now
+    })
+    return stmts.getUser.get(canonicalJid) || null
+  },
+
+  getUser: (jid, extraAlt = null) => {
+    if (!jid) return null
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    return findUserRowByAliases(aliases)
   },
 
   getUsersCount: () => {
-    return stmts.getUsersCount.get()?.count || 0
+    return stmts.getRegisteredUsersCount.get()?.count || 0
   },
 
-  setUserWarnedTime: (jid, timestamp) => {
+  getRegisteredUsersCount: () => {
+    return stmts.getRegisteredUsersCount.get()?.count || 0
+  },
+
+  getTotalTrackedUsersCount: () => {
+    return stmts.getTotalTrackedUsersCount.get()?.count || 0
+  },
+
+  setUserWarnedTime: (jid, timestamp, extra = {}) => {
     if (!jid) return
-    const normalized = jidNormalizedUser(jid)
-    stmts.setWarnedTime.run(normalized, timestamp)
-  },
-
-  getUserWarnedTime: (jid) => {
-    if (!jid) return null
-    const normalized = jidNormalizedUser(jid)
-    const user = stmts.getUser.get(normalized)
-    return user?.warnedAt || null
-  },
-
-  // 5. Blacklist Management Methods
-  addBlacklist: (targetJid, type, reason, durationMs = 0) => {
-    const normalized = jidNormalizedUser(targetJid)
     const now = Date.now()
-    const expiresAt = durationMs > 0 ? now + durationMs : 0
-    stmts.addBlacklist.run({
-      targetJid: normalized,
-      type: type || 'user',
-      reason: reason || 'No reason specified',
-      blacklistedAt: now,
-      expiresAt
+    const extraAlt = extra?.altJid || null
+    if (extraAlt) saveLidPairInternal(jid, extraAlt, now)
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const { pn, lid } = splitPnLidFromAliases(aliases, extra?.pn, extra?.lid)
+    const existing = findUserRowByAliases(aliases)
+    const canonicalJid = existing?.jid || pn || normalizeJidSafe(jid)
+
+    stmts.setWarnedTime.run({
+      jid: canonicalJid,
+      pn: pn || existing?.pn || null,
+      lid: lid || existing?.lid || null,
+      warnedAt: timestamp,
+      now
     })
   },
 
-  removeBlacklist: (targetJid) => {
-    if (!targetJid) return false
-    const normalized = jidNormalizedUser(targetJid)
-    const res = stmts.removeBlacklist.run(normalized)
-    return res.changes > 0
+  getUserWarnedTime: (jid, extraAlt = null) => {
+    if (!jid) return null
+    const user = store.getUser(jid, extraAlt)
+    return user?.warnedAt || null
   },
 
-  getBlacklist: (targetJid) => {
-    if (!targetJid) return null
-    const normalized = jidNormalizedUser(targetJid)
-    const row = stmts.getBlacklist.get(normalized)
-    if (!row) return null
+  resetUserWarning: (jid, extraAlt = null) => {
+    if (!jid) return false
+    const aliases = collectIdentityAliases(jid, extraAlt)
+    const existing = findUserRowByAliases(aliases)
+    if (!existing) return false
+    stmts.clearUserWarning.run(Date.now(), existing.jid)
+    return true
+  },
 
-    if (row.expiresAt > 0 && Date.now() > row.expiresAt) {
-      stmts.removeBlacklist.run(normalized)
-      return null
+  listUsers: ({ filter = 'all', search = '' } = {}) => {
+    const now = Date.now()
+    stmts.deleteExpiredBlacklists.run(now)
+
+    const userRows = stmts.listUsers.all()
+    const activeBans = stmts.listBlacklists.all().filter((b) => b.type === 'user')
+    const byCanonical = new Map()
+
+    for (const u of userRows) {
+      const aliases = collectIdentityAliases(u.jid, u.lid || u.pn)
+      const { pn, lid } = splitPnLidFromAliases(aliases, u.pn, u.lid)
+      const contact = store.getContact(u.jid, pn || lid)
+      const ban = findBlacklistRowByAliases(aliases)
+      const entry = {
+        jid: u.jid,
+        pn: pn || (u.jid.endsWith('@s.whatsapp.net') ? u.jid : null),
+        lid: lid || (u.jid.endsWith('@lid') ? u.jid : null),
+        name: u.name || null,
+        contactName: contact?.name || contact?.notify || null,
+        username: store.getUsername(u.jid, pn || lid) || null,
+        age: u.age || null,
+        registered: Boolean(u.registeredAt),
+        registeredAt: u.registeredAt || null,
+        warnedAt: u.warnedAt || null,
+        lastSeenAt: u.lastSeenAt || null,
+        commandCount: Number(u.commandCount || 0),
+        blacklist: ban || null
+      }
+      byCanonical.set(u.jid, entry)
     }
 
-    return row
-  },
-
-  listBlacklists: () => {
-    const rows = stmts.listBlacklists.all()
-    const now = Date.now()
-    const active = []
-    for (const row of rows) {
-      if (row.expiresAt > 0 && now > row.expiresAt) {
-        stmts.removeBlacklist.run(row.targetJid)
-      } else {
-        active.push(row)
+    // Include blacklisted users that may not yet have a row in users table.
+    for (const ban of activeBans) {
+      const aliases = collectIdentityAliases(ban.targetJid, ban.altJid)
+      const alreadyTracked = aliases.some((a) => {
+        for (const u of byCanonical.values()) {
+          if (u.jid === a || u.pn === a || u.lid === a) return true
+        }
+        return false
+      })
+      if (!alreadyTracked) {
+        const { pn, lid } = splitPnLidFromAliases(aliases)
+        const contact = store.getContact(ban.targetJid, ban.altJid)
+        byCanonical.set(ban.targetJid, {
+          jid: ban.targetJid,
+          pn,
+          lid,
+          name: null,
+          contactName: ban.targetName || contact?.name || contact?.notify || null,
+          username: store.getUsername(ban.targetJid, ban.altJid) || null,
+          age: null,
+          registered: false,
+          registeredAt: null,
+          warnedAt: null,
+          lastSeenAt: ban.blacklistedAt || null,
+          commandCount: 0,
+          blacklist: ban
+        })
       }
     }
+
+    let list = [...byCanonical.values()]
+    const cleanFilter = String(filter || 'all').toLowerCase()
+    if (cleanFilter === 'registered' || cleanFilter === 'terdaftar') {
+      list = list.filter((u) => u.registered)
+    } else if (cleanFilter === 'unregistered' || cleanFilter === 'belum') {
+      list = list.filter((u) => !u.registered)
+    } else if (cleanFilter === 'blacklist' || cleanFilter === 'banned') {
+      list = list.filter((u) => Boolean(u.blacklist))
+    }
+
+    const q = String(search || '').trim().toLowerCase().replace(/^@+/, '')
+    if (q) {
+      list = list.filter((u) => {
+        const hay = [u.name, u.contactName, u.username, u.jid, u.pn, u.lid, u.blacklist?.reason]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        return hay.includes(q)
+      })
+    }
+
+    return list
+  },
+
+  // 5. Blacklist Management Methods (PN <-> LID alias-aware + auto-expiry)
+  addBlacklist: (targetJid, type, reason, durationMs = 0, meta = {}) => {
+    const now = Date.now()
+    const normalized = normalizeJidSafe(targetJid)
+    const extraAlt = normalizeJidSafe(meta?.altJid || '') || null
+    if (extraAlt) saveLidPairInternal(normalized, extraAlt, now)
+
+    const aliases = type === 'chat' ? [normalized] : collectIdentityAliases(normalized, extraAlt)
+    const existing = findBlacklistRowByAliases(aliases)
+    const { pn, lid } = type === 'chat'
+      ? { pn: null, lid: null }
+      : splitPnLidFromAliases(aliases)
+
+    const canonicalTarget = existing?.targetJid || (type === 'chat' ? normalized : (pn || normalized))
+    const resolvedAlt = type === 'chat'
+      ? null
+      : (canonicalTarget === pn ? lid : pn) || extraAlt || existing?.altJid || null
+    const expiresAt = durationMs > 0 ? now + durationMs : 0
+
+    // Clean up any duplicate alias rows before upserting canonical row.
+    if (type !== 'chat') {
+      for (const alias of aliases) {
+        if (alias !== canonicalTarget) {
+          stmts.removeBlacklist.run(alias)
+        }
+      }
+    }
+
+    stmts.addBlacklist.run({
+      targetJid: canonicalTarget,
+      altJid: resolvedAlt,
+      targetName: meta?.targetName || existing?.targetName || null,
+      type: type || 'user',
+      reason: reason || 'Tidak ada alasan',
+      blacklistedBy: meta?.blacklistedBy || null,
+      blacklistedAt: now,
+      expiresAt,
+      updatedAt: now
+    })
+
+    const entry = stmts.getBlacklist.get(canonicalTarget)
+    return {
+      updated: Boolean(existing),
+      previous: existing || null,
+      entry
+    }
+  },
+
+  removeBlacklistEntry: (targetJid, extraAlt = null) => {
+    if (!targetJid) return { removed: false, entry: null, removedCount: 0 }
+    const aliases = collectIdentityAliases(targetJid, extraAlt)
+    const existing = findBlacklistRowByAliases(aliases)
+    let removedCount = 0
+    const tx = db.transaction(() => {
+      for (const alias of aliases) {
+        removedCount += stmts.removeBlacklistByAny.run(alias, alias).changes
+      }
+      if (existing) {
+        removedCount += stmts.removeBlacklist.run(existing.targetJid).changes
+      }
+    })
+    tx()
+    return { removed: removedCount > 0, entry: existing || null, removedCount }
+  },
+
+  removeBlacklist: (targetJid, extraAlt = null) => {
+    return store.removeBlacklistEntry(targetJid, extraAlt).removed
+  },
+
+  clearBlacklists: (scope = 'all') => {
+    const now = Date.now()
+    const clean = String(scope || 'all').toLowerCase()
+    if (clean === 'expired') {
+      return stmts.deleteExpiredBlacklists.run(now).changes
+    }
+    if (clean === 'user') {
+      return stmts.clearBlacklistsByType.run('user').changes
+    }
+    if (clean === 'chat' || clean === 'grup' || clean === 'group') {
+      return stmts.clearBlacklistsByType.run('chat').changes
+    }
+    return stmts.clearAllBlacklists.run().changes
+  },
+
+  getBlacklist: (targetJid, extraAlt = null) => {
+    if (!targetJid) return null
+    const aliases = collectIdentityAliases(targetJid, extraAlt)
+    return findBlacklistRowByAliases(aliases)
+  },
+
+  listBlacklists: ({ type = 'all', mode = 'all', search = '' } = {}) => {
+    const now = Date.now()
+    stmts.deleteExpiredBlacklists.run(now)
+    let active = stmts.listBlacklists.all()
+
+    const cleanType = String(type || 'all').toLowerCase()
+    if (cleanType === 'user') {
+      active = active.filter((row) => row.type === 'user')
+    } else if (cleanType === 'chat' || cleanType === 'grup' || cleanType === 'group') {
+      active = active.filter((row) => row.type === 'chat')
+    }
+
+    const cleanMode = String(mode || 'all').toLowerCase()
+    if (cleanMode === 'permanent' || cleanMode === 'permanen') {
+      active = active.filter((row) => !row.expiresAt || row.expiresAt <= 0)
+    } else if (cleanMode === 'temporary' || cleanMode === 'sementara') {
+      active = active.filter((row) => row.expiresAt > 0)
+    }
+
+    const q = String(search || '').trim().toLowerCase()
+    if (q) {
+      active = active.filter((row) => {
+        const liveName = row.type === 'chat'
+          ? store.getGroupSubject(row.targetJid)
+          : store.getName(row.targetJid, row.altJid)
+        const hay = [row.targetJid, row.altJid, row.targetName, liveName, row.reason]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        return hay.includes(q)
+      })
+    }
+
     return active
   },
 
   getBlacklistCount: () => {
-    return stmts.getBlacklistCount.get()?.count || 0
+    const now = Date.now()
+    stmts.deleteExpiredBlacklists.run(now)
+    return stmts.getBlacklistCount.get(now)?.count || 0
+  },
+
+  // 5B. Chat & Group Management Methods
+  upsertChatActivity: (jid, { type = null, name = null, isCommand = false } = {}) => {
+    if (!jid) return null
+    const norm = normalizeJidSafe(jid)
+    if (!norm || norm === 'status@broadcast' || norm.endsWith('@newsletter')) return null
+    const resolvedType = type || (norm.endsWith('@g.us') ? 'group' : 'private')
+    const now = Date.now()
+    stmts.upsertChatActivity.run({
+      jid: norm,
+      type: resolvedType,
+      name: name || null,
+      cmdInc: isCommand ? 1 : 0,
+      now
+    })
+    return stmts.getChat.get(norm) || null
+  },
+
+  getChat: (jid) => {
+    if (!jid) return null
+    const norm = normalizeJidSafe(jid)
+    const row = stmts.getChat.get(norm)
+    if (!row) return null
+    if (row.muted === 1 && row.mutedUntil > 0 && Date.now() >= row.mutedUntil) {
+      const now = Date.now()
+      stmts.clearExpiredChatMutes.run(now, now)
+      return stmts.getChat.get(norm) || null
+    }
+    return row
+  },
+
+  setChatMute: (jid, muted, { durationMs = 0, reason = '', type = null, name = null } = {}) => {
+    if (!jid) return null
+    const norm = normalizeJidSafe(jid)
+    const now = Date.now()
+    const resolvedType = type || (norm.endsWith('@g.us') ? 'group' : 'private')
+    const mutedInt = muted ? 1 : 0
+    const mutedUntil = muted && durationMs > 0 ? now + durationMs : 0
+    stmts.setChatMute.run({
+      jid: norm,
+      type: resolvedType,
+      name: name || null,
+      muted: mutedInt,
+      mutedUntil,
+      muteReason: muted ? (reason || 'Dibisukan oleh pemilik bot') : null,
+      now
+    })
+    return stmts.getChat.get(norm) || null
+  },
+
+  setChatBypassRegister: (jid, enabled, { type = null, name = null } = {}) => {
+    if (!jid) return null
+    const norm = normalizeJidSafe(jid)
+    const now = Date.now()
+    const resolvedType = type || (norm.endsWith('@g.us') ? 'group' : 'private')
+    stmts.setChatBypassRegister.run({
+      jid: norm,
+      type: resolvedType,
+      name: name || null,
+      bypassRegister: enabled ? 1 : 0,
+      now
+    })
+    return stmts.getChat.get(norm) || null
+  },
+
+  setChatWhitelist: (jid, enabled, { type = null, name = null } = {}) => {
+    if (!jid) return null
+    const norm = normalizeJidSafe(jid)
+    const now = Date.now()
+    const resolvedType = type || (norm.endsWith('@g.us') ? 'group' : 'private')
+    stmts.setChatWhitelist.run({
+      jid: norm,
+      type: resolvedType,
+      name: name || null,
+      whitelisted: enabled ? 1 : 0,
+      now
+    })
+    return stmts.getChat.get(norm) || null
+  },
+
+  isChatWhitelisted: (jid) => {
+    if (!jid) return false
+    const row = stmts.getChat.get(normalizeJidSafe(jid))
+    return Boolean(row && row.whitelisted === 1)
+  },
+
+  listChats: ({ filter = 'all', search = '', defaultGroupBlacklist = false } = {}) => {
+    const now = Date.now()
+    stmts.deleteExpiredBlacklists.run(now)
+    stmts.clearExpiredChatMutes.run(now, now)
+
+    const chatRows = stmts.listChats.all()
+    const groupRows = stmts.listGroups.all()
+    const activeChatBans = stmts.listBlacklists.all().filter((b) => b.type === 'chat')
+    const merged = new Map()
+
+    for (const c of chatRows) {
+      merged.set(c.jid, {
+        jid: c.jid,
+        type: c.type || (c.jid.endsWith('@g.us') ? 'group' : 'private'),
+        name: c.name || null,
+        participantCount: null,
+        muted: Boolean(c.muted === 1),
+        mutedUntil: c.mutedUntil || 0,
+        muteReason: c.muteReason || null,
+        bypassRegister: Boolean(c.bypassRegister === 1),
+        whitelisted: Boolean(c.whitelisted === 1),
+        defaultBlacklisted: false,
+        commandCount: Number(c.commandCount || 0),
+        lastActiveAt: c.lastActiveAt || c.updatedAt || 0,
+        blacklist: null
+      })
+    }
+
+    for (const g of groupRows) {
+      const norm = normalizeJidSafe(g.id)
+      let participantCount = null
+      try {
+        const meta = JSON.parse(g.metadata)
+        if (Array.isArray(meta?.participants)) participantCount = meta.participants.length
+      } catch {}
+      const existing = merged.get(norm)
+      if (existing) {
+        existing.type = 'group'
+        if (g.subject && g.subject !== 'Unknown Group') existing.name = g.subject
+        existing.participantCount = participantCount
+        if (!existing.lastActiveAt && g.updatedAt) existing.lastActiveAt = g.updatedAt
+      } else {
+        merged.set(norm, {
+          jid: norm,
+          type: 'group',
+          name: g.subject && g.subject !== 'Unknown Group' ? g.subject : null,
+          participantCount,
+          muted: false,
+          mutedUntil: 0,
+          muteReason: null,
+          bypassRegister: false,
+          whitelisted: false,
+          defaultBlacklisted: false,
+          commandCount: 0,
+          lastActiveAt: g.updatedAt || 0,
+          blacklist: null
+        })
+      }
+    }
+
+    for (const ban of activeChatBans) {
+      const norm = normalizeJidSafe(ban.targetJid)
+      const existing = merged.get(norm)
+      if (existing) {
+        existing.blacklist = ban
+        if (!existing.name && ban.targetName) existing.name = ban.targetName
+      } else {
+        merged.set(norm, {
+          jid: norm,
+          type: norm.endsWith('@g.us') ? 'group' : 'private',
+          name: ban.targetName || null,
+          participantCount: null,
+          muted: false,
+          mutedUntil: 0,
+          muteReason: null,
+          bypassRegister: false,
+          whitelisted: false,
+          defaultBlacklisted: false,
+          commandCount: 0,
+          lastActiveAt: ban.blacklistedAt || 0,
+          blacklist: ban
+        })
+      }
+    }
+
+    // Attach active bans & effective default-blacklist state to every entry.
+    for (const item of merged.values()) {
+      if (!item.blacklist) {
+        const ban = findBlacklistRowByAliases(
+          item.type === 'group' ? [item.jid] : collectIdentityAliases(item.jid)
+        )
+        if (ban && (item.type === 'group' || ban.type === 'chat')) {
+          item.blacklist = ban
+        }
+      }
+      if (!item.name && item.type === 'private') {
+        const resolvedName = store.getName(item.jid)
+        if (resolvedName && resolvedName !== 'Anonymous') item.name = resolvedName
+      }
+      item.defaultBlacklisted = Boolean(
+        defaultGroupBlacklist && item.type === 'group' && !item.whitelisted && !item.blacklist
+      )
+    }
+
+    let list = [...merged.values()].sort((a, b) => (b.lastActiveAt || 0) - (a.lastActiveAt || 0))
+    const cleanFilter = String(filter || 'all').toLowerCase()
+    if (cleanFilter === 'group' || cleanFilter === 'grup') {
+      list = list.filter((c) => c.type === 'group')
+    } else if (cleanFilter === 'private' || cleanFilter === 'pribadi') {
+      list = list.filter((c) => c.type === 'private')
+    } else if (cleanFilter === 'blacklist' || cleanFilter === 'banned') {
+      list = list.filter((c) => Boolean(c.blacklist || c.defaultBlacklisted))
+    } else if (cleanFilter === 'whitelist' || cleanFilter === 'allowed' || cleanFilter === 'izin') {
+      list = list.filter((c) => c.type === 'group' && c.whitelisted && !c.blacklist)
+    } else if (cleanFilter === 'mute' || cleanFilter === 'muted') {
+      list = list.filter((c) => c.muted)
+    } else if (cleanFilter === 'bebas' || cleanFilter === 'bypass') {
+      list = list.filter((c) => c.bypassRegister)
+    }
+
+    const q = String(search || '').trim().toLowerCase()
+    if (q) {
+      list = list.filter((c) => {
+        const hay = [c.name, c.jid, c.blacklist?.reason, c.muteReason]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        return hay.includes(q)
+      })
+    }
+
+    return list
+  },
+
+  getChatSummaryCounts: (defaultGroupBlacklist = false) => {
+    const all = store.listChats({ filter: 'all', defaultGroupBlacklist })
+    const explicitBlacklisted = all.filter((c) => Boolean(c.blacklist)).length
+    const defaultBlacklisted = all.filter((c) => c.defaultBlacklisted).length
+    const whitelistedGroups = all.filter((c) => c.type === 'group' && c.whitelisted && !c.blacklist).length
+    return {
+      total: all.length,
+      groups: all.filter((c) => c.type === 'group').length,
+      privates: all.filter((c) => c.type === 'private').length,
+      blacklisted: explicitBlacklisted + defaultBlacklisted,
+      explicitBlacklisted,
+      defaultBlacklisted,
+      whitelistedGroups,
+      muted: all.filter((c) => c.muted).length,
+      bypassRegister: all.filter((c) => c.bypassRegister).length
+    }
+  },
+
+  pruneExpiredAccessControls: () => {
+    const now = Date.now()
+    const bl = stmts.deleteExpiredBlacklists.run(now).changes
+    const mutes = stmts.clearExpiredChatMutes.run(now, now).changes
+    return { expiredBlacklists: bl, expiredMutes: mutes }
   },
 
   getContactsCount: () => {

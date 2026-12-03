@@ -139,8 +139,21 @@ const EXTRA_VIEWONCE_MEDIA = {
   stickerMessage: { mediaType: 'sticker', downloadType: 'sticker' }
 }
 
-// Compatible local fallback when node_modules is on an older elaina-baileys build before commit 369b6ea.
-class FallbackExtracViewOnceMessageTYPE {
+// Detects WhatsApp <unavailable type="view_once"> ciphertext stubs (introduced in elaina-baileys 4ed00f9)
+// where the server intentionally withholds the view-once media payload from companion devices.
+export function isUnavailableViewOnceStub(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== 'object') return false
+  const msgObj = rawMessage.message || rawMessage.msg
+  const hasPayload = Boolean(msgObj && typeof msgObj === 'object' && Object.keys(msgObj).length > 0)
+  if (hasPayload) return false
+  const stubType = rawMessage.messageStubType
+  const ciphertextStub = proto?.WebMessageInfo?.StubType?.CIPHERTEXT ?? 2
+  return Boolean(rawMessage.key?.isViewOnce || rawMessage.isViewOnce || stubType === ciphertextStub)
+}
+
+// Local View-Once extractor with RAM TTL cache supporting all 7 WhatsApp view-once types
+// (used natively after upstream elaina-baileys commit 5361236 removed extract-view-once.js).
+class LocalViewOnceExtractor {
   #cache = new Map()
   #ttl
   #download
@@ -157,7 +170,15 @@ class FallbackExtracViewOnceMessageTYPE {
   }
 
   async #read(input) {
+    if (isUnavailableViewOnceStub(input)) {
+      throw new Error('Konten sekali lihat tidak diteruskan oleh server WhatsApp ke perangkat tertaut (placeholder tidak tersedia).')
+    }
+
     const content = getMessageContent(input)
+    if (!content || typeof content !== 'object' || Object.keys(content).length === 0) {
+      throw new Error('Konten sekali lihat tidak tersedia atau sudah kedaluwarsa.')
+    }
+
     const info = {
       sender: input?.sender || input?.key?.participant || null,
       chat: input?.chat || input?.key?.remoteJid || null
@@ -165,15 +186,26 @@ class FallbackExtracViewOnceMessageTYPE {
     const text = content?.conversation || content?.extendedTextMessage?.text
     if (text) return { mediaType: 'text', text, ...info }
 
-    const standardTypes = { imageMessage: 'image', videoMessage: 'video', audioMessage: 'audio' }
-    const type = Object.keys(standardTypes).find((k) => content?.[k])
-    if (!type) throw new Error('View-once payload is unavailable or unsupported')
+    const allTypes = {
+      imageMessage: { mediaType: 'image', downloadType: 'image' },
+      videoMessage: { mediaType: 'video', downloadType: 'video' },
+      audioMessage: { mediaType: 'audio', downloadType: 'audio' },
+      ptvMessage: { mediaType: 'ptv', downloadType: 'video' },
+      documentMessage: { mediaType: 'document', downloadType: 'document' },
+      stickerMessage: { mediaType: 'sticker', downloadType: 'sticker' }
+    }
+    const typeKey = Object.keys(allTypes).find((k) => content?.[k])
+    if (!typeKey) {
+      throw new Error('Konten sekali lihat tidak tersedia atau format media tidak didukung.')
+    }
 
-    const node = content[type]
-    if (!node.directPath && !node.url) throw new Error('View-once media has no directPath or URL')
+    const { mediaType, downloadType } = allTypes[typeKey]
+    const node = content[typeKey]
+    if (!node.directPath && !node.url) {
+      throw new Error('Media sekali lihat tidak memiliki tautan unduhan (directPath/URL kosong).')
+    }
 
-    const mediaType = standardTypes[type]
-    const stream = await this.#download(node, mediaType)
+    const stream = await this.#download(node, downloadType)
     const chunks = []
     for await (const chunk of stream) chunks.push(Buffer.from(chunk))
 
@@ -182,12 +214,15 @@ class FallbackExtracViewOnceMessageTYPE {
       buffer: Buffer.concat(chunks),
       mimetype: node.mimetype || undefined,
       caption: node.caption || '',
+      fileName: node.fileName || node.title || undefined,
+      isAnimated: Boolean(node.isAnimated),
+      isLottie: Boolean(node.isLottie),
       ...info
     }
   }
 
   async cacheIncoming(input) {
-    if (!detectViewOnce(input) || input?.key?.fromMe) return null
+    if (!detectViewOnce(input) || input?.key?.fromMe || isUnavailableViewOnceStub(input)) return null
     const result = await this.#read(input)
     const key = this.#cacheKey(input)
     if (key) this.#cache.set(key, { ...result, cachedAt: Date.now() })
@@ -209,8 +244,11 @@ class FallbackExtracViewOnceMessageTYPE {
   async extract(input) {
     const cached = this.get(input)
     if (cached) return cached
-    if (!detectViewOnce(input)) throw new Error('Message is not view-once')
-    return this.#read(input)
+    if (!detectViewOnce(input)) throw new Error('Pesan yang dipilih bukan pesan sekali lihat.')
+    const result = await this.#read(input)
+    const key = this.#cacheKey(input)
+    if (key) this.#cache.set(key, { ...result, cachedAt: Date.now() })
+    return result
   }
 
   prune() {
@@ -225,7 +263,7 @@ class FallbackExtracViewOnceMessageTYPE {
   }
 }
 
-const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || FallbackExtracViewOnceMessageTYPE
+const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || LocalViewOnceExtractor
 const socketViewOnceExtractors = new WeakMap()
 const activeExtractors = new Set()
 
@@ -301,13 +339,13 @@ async function readExtendedViewOnce(input) {
 }
 
 export async function cacheViewOnceMessage(sock, rawMessage) {
-  if (!rawMessage || !detectViewOnce(rawMessage)) return null
+  if (!rawMessage || !detectViewOnce(rawMessage) || isUnavailableViewOnceStub(rawMessage)) return null
 
   const extractor = getViewOnceExtractor(sock)
   let result = null
 
   try {
-    // Upstream cacheIncoming skips fromMe:true; extract directly for self-sent/linked-device view-once
+    // Extract directly for self-sent/linked-device view-once as well as incoming view-once.
     result = rawMessage?.key?.fromMe
       ? await extractor.extract(rawMessage)
       : await extractor.cacheIncoming(rawMessage)
@@ -922,10 +960,22 @@ export function smsg(sock, m) {
   m.isFromMe = Boolean(key.fromMe)
 
   const botJid = jidNormalizedUser(sock.user.id)
+  const botLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : ''
   m.botJid = botJid
+  m.botLid = botLid
   m.sender = m.isFromMe ? botJid : (m.isGroup ? key.participant : m.chat)
-  m.senderNumber = m.sender ? m.sender.replace(/[^0-9]/g, '') : ''
-  m.isOwner = config.ownerNumbers.includes(m.senderNumber) || m.isFromMe
+  const rawAlt = m.isFromMe ? botLid : (m.isGroup ? key.participantAlt : key.remoteJidAlt)
+  m.senderAlt = rawAlt ? jidNormalizedUser(rawAlt) : null
+  if (m.sender && m.senderAlt) {
+    store.saveLidMapping(m.sender, m.senderAlt)
+  }
+  const resolvedPn = m.sender?.endsWith('@s.whatsapp.net')
+    ? m.sender
+    : (m.senderAlt?.endsWith('@s.whatsapp.net') ? m.senderAlt : store.getPn(m.sender))
+  const effectiveSenderForNumber = resolvedPn || m.sender || ''
+  m.senderNumber = effectiveSenderForNumber ? effectiveSenderForNumber.replace(/[^0-9]/g, '') : ''
+  const ownerNumbers = Array.isArray(config.ownerNumbers) ? config.ownerNumbers : []
+  m.isOwner = ownerNumbers.includes(m.senderNumber) || m.isFromMe
   m.pushName = m.pushName || (m.isFromMe ? config.botName : 'Anonymous')
 
   m.isViewOnce = detectViewOnce(m)

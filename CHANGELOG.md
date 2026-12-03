@@ -711,3 +711,70 @@ This release introduces a non-root WhatsApp Linked Device Call Debugger inspired
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v1.8.0 ✧
+› Integrated User & Chat Management Release / Unified PN↔LID Validation Engine, Default Group Blacklist Policy, Complete User/Chat/Blacklist Lists & `@rexxhayanasi/elaina-baileys` Upstream Sync (`4ed00f9`)
+
+This release introduces a unified User & Chat Management architecture backed by SQLite, upgrades blacklist/unblacklist/listing with strict cross-alias (`PN ↔ LID` and `@username`) validation, enables default-deny blacklist protection for all groups (`defaultGroupBlacklist: true`), and syncs with upstream `@rexxhayanasi/elaina-baileys` (`4ed00f9`).
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Unified Identity, Access & Validation Engine (`utils/accessManager.js`, `utils/store.js`, `utils/myfunction.js`, `handler.js`)
+    › Cross-Alias `PN ↔ LID` & `@username` Unification:
+      - Automatically harvests `participantAlt` / `remoteJidAlt` pairs on incoming `messages.upsert` and bridges `sock.signalRepository.lidMapping` so users cannot bypass bans or duplicate registrations across `@lid` and `@s.whatsapp.net`.
+      - Upgraded `smsg()` in `utils/myfunction.js` with `m.senderAlt`, `m.botLid`, and LID-aware `m.isOwner` detection; upgraded `handler.js` admin/botAdmin checks to match across linked aliases.
+      - Centralized `evaluateIncomingAccess()` gate in `utils/accessManager.js` enforcing: Chat Blacklist ➔ Default Group Blacklist ➔ User Blacklist (PN+LID) ➔ Chat Mute (with auto-expiry) ➔ Per-Chat Registration Bypass ➔ Unified User Registration (PN+LID), while always preserving Owner access.
+    › Shared Validators & Parsers:
+      - Unified target resolver (`resolveCommandTarget`) supporting reply, `@mention`, `@username`, local/international phone numbers (`08...` auto-normalized to `628...`, `+628...`), full JIDs (`@s.whatsapp.net`, `@lid`, `@g.us`), `here`/`sini` shortcuts, and `#nomor` list index references.
+      - Compound duration parser (`30s`, `15m`, `2h`, `7d`, `2w`, `1d12h`, `2h30m`, `0`/`permanen`, capped at `3650d`), strict registration profile validator (`nama.umur` shared by `!register` and `!user add`), owner/bot protection across PN & LID, and validated pagination (`paginateList`).
+    › Non-Destructive SQLite Schema Upgrade (`utils/store.js`):
+      - Safely migrated `users` (`pn`, `lid`, `lastSeenAt`, `commandCount`, `updatedAt`), `blacklist` (`altJid`, `targetName`, `blacklistedBy`, `updatedAt`), and `contacts` (`username`) via idempotent `PRAGMA table_info` + `ALTER TABLE`.
+      - Added `chats` table (`jid`, `type`, `name`, `muted`, `mutedUntil`, `muteReason`, `bypassRegister`, `whitelisted`, `commandCount`, `lastActiveAt`, `updatedAt`) plus periodic pruning (`pruneExpiredAccessControls()` in `index.js`).
+
+[+] 2. Default Group Blacklist Policy (`config.json`, `utils/accessManager.js`, `utils/store.js`)
+    › Added `"defaultGroupBlacklist": true` in `config.json`: every group (`@g.us`) is blocked by default for non-owners (including newly joined groups) unless explicitly whitelisted (`chats.whitelisted = 1`).
+    › Private chats remain unaffected and owner access stays active across all groups so owners can run `!unblacklist` or `!chat allow` inside any group to grant access.
+    › Permanent `!blacklist` on a previously whitelisted group automatically revokes its whitelist; temporary `!blacklist <durasi>` blocks for the requested period without losing whitelist state.
+    › Global policy can be toggled live via `!chat defaultbl on|off`.
+
+[+] 3. Upgraded Blacklist Suite & New User/Chat Management Plugins (`plugins/owner/*`, `plugins/user/register.js`, `plugins/general/stats.js`)
+    › `plugins/owner/blacklist.js` (`!blacklist`, `!ban`, `!blockchat`): supports optional `user`/`grup` scope, `08...`/`@lid`/`@username`/`here`, compound durations, reason-only permanent bans, alias deduplication, update diff display, and owner/bot LID protection.
+    › `plugins/owner/unblacklist.js` (`!unblacklist`, `!unban`, `!unblockchat`): supports fast `#nomor` removal from `!listblacklist`, cross-alias PN/LID removal, automatic group whitelisting under `defaultGroupBlacklist`, plus confirmed bulk cleanup (`expired`, `all user`, `all grup`, `all confirm`).
+    › `plugins/owner/listblacklist.js` (`!listblacklist`, `!listban`): adds summary counters, default group policy indicator, strict filters (`user`, `grup`, `permanen`, `sementara`), keyword search (`cari <kata>`), pagination (`10`/page), resolved group/contact names, `#nomor` references, and expiry timestamps.
+    › `plugins/owner/usermanage.js` (`!user`, `!usermanage`, `!listuser`, `!unreg`): complete owner user management (`list [terdaftar|belum|blacklist]`, `cari`, `info`, `add`/`edit`, `unreg`, `resetwarn`, `blacklist`/`unblacklist`) displaying PN, LID, `@username`, registration profile, and activity stats.
+    › `plugins/owner/chatmanage.js` (`!chat`, `!chatmanage`, `!listchat`): complete owner chat & group management (`list [grup|pribadi|blacklist|izin|mute|bebas]`, `cari`, `info`, `allow`, `defaultbl`, `mute`/`unmute`, `bypass`, `blacklist`/`unblacklist`, `sync`).
+    › `plugins/user/register.js` & `plugins/general/stats.js`: wired unified PN↔LID registration checks, multi-word names (`Budi Santoso.20`), and accurate registered-user / active-blacklist counts.
+
+[+] 4. Upstream `@rexxhayanasi/elaina-baileys` Sync (`a364c6e` ➔ `4ed00f9`)
+    › Synced engine to commit `4ed00f9` bringing official WA Web pairing code stanza fixes (`9f318cd`), LID-mode USync contact protocol alignment (`8ec324b`), `username.update` notifications (`269a149`), and `<unavailable type="view_once">` ciphertext stub handling (`4ed00f9`).
+    › Replaced dependency on the removed upstream `extract-view-once.js` (`5361236`) with hardened native `LocalViewOnceExtractor` supporting all 7 view-once types in RAM + SQLite and added `isUnavailableViewOnceStub()` guards in `utils/myfunction.js` and `handler.js` to prevent false cache error logs on empty view-once placeholders.
+    › Added `username.update` and `contacts.upsert`/`contacts.update` username persistence in `utils/store.js` with `@username` lookup and display across user management commands.
+
+✧ File Modification Matrix (v1.7.1 vs v1.8.0) ✧
+
+› package.json & config.json        ➔ Bumped version to 1.8.0; set `"defaultGroupBlacklist": true` and `"callDebug": false`.
+› index.js                          ➔ Wired periodic `store.pruneExpiredAccessControls()` cleanup.
+› handler.js                        ➔ Replaced ad-hoc checks with `evaluateIncomingAccess()`, added alias-aware admin checks and empty view-once stub guard.
+› ./utils/accessManager.js          ➔ NEW: Centralized PN↔LID/@username identity resolver, duration/target/registration validators, default group blacklist helpers, and incoming access gate.
+› ./utils/store.js                  ➔ Added `chats` table, safe schema migrations (`users`, `blacklist`, `contacts.username`), LID auto-harvesting, `username.update` listener, and alias-aware user/chat/blacklist APIs.
+› ./utils/myfunction.js             ➔ Hardened `LocalViewOnceExtractor` for all 7 types, added `isUnavailableViewOnceStub()`, added `m.senderAlt`/`m.botLid` & LID-aware `m.isOwner` in `smsg()`.
+› ./plugins/owner/blacklist.js      ➔ Upgraded with unified validation, compound durations, `08...`/`@lid`/`@username` support, and whitelist revocation.
+› ./plugins/owner/unblacklist.js    ➔ Upgraded with `#nomor` removal, group whitelisting, cross-alias cleanup, and bulk `expired`/`all` modes.
+› ./plugins/owner/listblacklist.js  ➔ Upgraded with filters, search, pagination, resolved names, `#nomor` index, and default group policy status.
+› ./plugins/owner/usermanage.js     ➔ NEW: Owner user management plugin (`user`, `usermanage`, `listuser`, `unreg`).
+› ./plugins/owner/chatmanage.js     ➔ NEW: Owner chat & group management plugin (`chat`, `chatmanage`, `listchat`).
+› ./plugins/user/register.js        ➔ Integrated unified PN↔LID identity and shared registration validator.
+› ./plugins/general/stats.js        ➔ Updated to display accurate registered user and active blacklist counts.
+› README.md & CHANGELOG.md          ➔ Updated documentation, config schema, command table, and appended v1.8.0 release notes.
+
+✧ Metadata ✧
+
+› Version : 1.8.0
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ 4ed00f9)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

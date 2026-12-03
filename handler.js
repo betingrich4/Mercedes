@@ -3,6 +3,7 @@ import logger from './utils/logger.js'
 import store from './utils/store.js'
 import { executePlugin } from './utils/errorHandler.js'
 import { smsg, getConfig, cacheViewOnceMessage } from './utils/myfunction.js'
+import { evaluateIncomingAccess } from './utils/accessManager.js'
 
 const BOT_START_TIME = Date.now()
 let LAST_CONNECTED_AT = BOT_START_TIME
@@ -163,7 +164,8 @@ export async function handleMessages(sock, rawM, plugins) {
   const config = getConfig()
 
   // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD, NON-BLOCKING) ────────────────────
-  if (m.isViewOnce) {
+  // Skip empty <unavailable type="view_once"> ciphertext stubs so no noisy cache errors log.
+  if (m.isViewOnce && rawM.message && Object.keys(rawM.message).length > 0) {
     if (msgId) store.markMessageProcessed(chat, msgId, true)
     void cacheIncomingViewOnce(sock, rawM, m)
   }
@@ -235,13 +237,15 @@ export async function handleMessages(sock, rawM, plugins) {
 
     if (groupMetadata) {
       const participants = groupMetadata.participants || []
-      const normalizedSender = jidNormalizedUser(m.sender)
+      const senderAliases = new Set(store.getAllAliases(m.sender, m.senderAlt))
+      const botAliases = new Set(store.getAllAliases(m.botJid, m.botLid))
       for (let i = 0; i < participants.length; i++) {
         const p = participants[i]
         if (p.admin === 'admin' || p.admin === 'superadmin') {
           const normId = jidNormalizedUser(p.id)
-          if (normId === normalizedSender) isAdmin = true
-          if (normId === m.botJid) isBotAdmin = true
+          const altId = p.jid ? jidNormalizedUser(p.jid) : ''
+          if (senderAliases.has(normId) || (altId && senderAliases.has(altId))) isAdmin = true
+          if (botAliases.has(normId) || (altId && botAliases.has(altId))) isBotAdmin = true
         }
       }
     }
@@ -254,45 +258,16 @@ export async function handleMessages(sock, rawM, plugins) {
   m.commandName = command
   m.usedPrefix = matchedPrefix
 
-  // ─── BLACKLIST CHECK (USER & CHAT) ──────────────────────────────────────────
-  if (!m.isOwner) {
-    const isChatBlacklisted = store.getBlacklist(m.chat)
-    const isUserBlacklisted = store.getBlacklist(m.sender)
-    if (isChatBlacklisted || isUserBlacklisted) {
-      return
-    }
-  }
-
-  // ─── USER REGISTRATION & DAILY WARNING RATE LIMIT ───────────────────────────
-  const isRegisterCommand = ['register', 'reg'].includes(command) || matchedPlugin.unregistered === true
-  if (!m.isOwner && !isRegisterCommand) {
-    const registeredUser = store.getUser(m.sender)
-    if (!registeredUser || !registeredUser.registeredAt) {
-      const lastWarned = store.getUserWarnedTime(m.sender)
-      const ONE_DAY = 24 * 60 * 60 * 1000
-
-      if (lastWarned && now - Number(lastWarned) < ONE_DAY) {
-        return
-      }
-
-      store.setUserWarnedTime(m.sender, now)
-
-      const warningText =
-        `*Registrasi Diperlukan*\n\n` +
-        `Akun kamu belum terdaftar di sistem ${config.botName || 'Marimo'}.\n` +
-        `Daftar melalui chat pribadi untuk mengakses perintah bot.\n\n` +
-        `*Format:*\n` +
-        `\`${matchedPrefix}register nama.umur\`\n\n` +
-        `*Contoh:*\n` +
-        `\`${matchedPrefix}register Budi.20\``
-
+  // ─── INTEGRATED ACCESS GATE (BLACKLIST, MUTE, PN↔LID IDENTITY & REGISTRATION) ─
+  const access = await evaluateIncomingAccess(sock, m, command, matchedPlugin, groupMetadata)
+  if (!access.allowed) {
+    if (access.reason === 'unregistered_warn' && access.warningText) {
       if (m.isGroup) {
-        await sock.sendMessage(m.sender, { text: warningText }).catch(() => {})
-        return await m.reply(warningText)
+        await sock.sendMessage(m.sender, { text: access.warningText }).catch(() => {})
       }
-
-      return await m.reply(warningText)
+      return await m.reply(access.warningText)
     }
+    return
   }
 
   logger.command(m, {

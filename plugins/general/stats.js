@@ -40,9 +40,10 @@ const handler = async (m, { conn }) => {
   const procMem = process.memoryUsage()
   const latency = Date.now() - start
 
-  const totalUsers = store.getUsersCount()
+  const totalUsers = store.getRegisteredUsersCount()
   const totalBlacklists = store.getBlacklistCount()
-  const totalGroups = store.getGroupsCount()
+  const chatSummary = store.getChatSummaryCounts()
+  const totalGroups = chatSummary.groups
   const totalContacts = store.getContactsCount()
 
   const sessionDbSize = getPathSize('./database/session/session.db')
