@@ -2,10 +2,41 @@ import Database from 'better-sqlite3'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
+  BufferJSON,
   useSqliteAuthState,
   jidNormalizedUser
 } from '@rexxhayanasi/elaina-baileys'
 import { canPersistAuthCreds, migrateLegacyAuthCreds } from './pairingGuard.js'
+
+function serializeMessageJson(message) {
+  return JSON.stringify(message, BufferJSON.replacer)
+}
+
+function reviveLegacyBuffers(value, depth = 0) {
+  if (!value || typeof value !== 'object' || depth > 12) return value
+  if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value
+  if (value.type === 'Buffer') {
+    if (typeof value.data === 'string') return Buffer.from(value.data, 'base64')
+    if (Array.isArray(value.data)) return Buffer.from(value.data)
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => reviveLegacyBuffers(item, depth + 1))
+  }
+  const keys = Object.keys(value)
+  if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+    return Buffer.from(keys.sort((a, b) => Number(a) - Number(b)).map((k) => Number(value[k])))
+  }
+  for (const key of keys) {
+    value[key] = reviveLegacyBuffers(value[key], depth + 1)
+  }
+  return value
+}
+
+function deserializeMessageJson(raw) {
+  if (!raw) return undefined
+  const parsed = JSON.parse(raw, BufferJSON.reviver)
+  return reviveLegacyBuffers(parsed)
+}
 
 // ─── ENSURE TARGET DIRECTORY EXISTS ──────────────────────────────────────────
 const DB_DIR = './database/session'
@@ -725,7 +756,7 @@ export const store = {
             remoteJid: m.key.remoteJid,
             participant: m.key.participant || null,
             fromMe: m.key.fromMe ? 1 : 0,
-            message: JSON.stringify(m.message),
+            message: serializeMessageJson(m.message),
             timestamp: Number(m.messageTimestamp || Math.floor(now / 1000))
           })
         }
@@ -783,7 +814,7 @@ export const store = {
   loadMessage: async (remoteJid, id) => {
     try {
       const row = stmts.getMessage.get(remoteJid, id)
-      return row ? JSON.parse(row.message) : undefined
+      return row ? deserializeMessageJson(row.message) : undefined
     } catch {
       return undefined
     }
@@ -793,7 +824,7 @@ export const store = {
     try {
       if (!id) return undefined
       const row = stmts.getMessageById.get(id)
-      return row ? JSON.parse(row.message) : undefined
+      return row ? deserializeMessageJson(row.message) : undefined
     } catch {
       return undefined
     }

@@ -1,13 +1,13 @@
 import {
-  extractViewOnceMessage,
+  extractViewOnceSafe,
   convertBufferToPtt,
   probeVideoMetadata
 } from '../../utils/myfunction.js'
 
 const handler = async (m, { conn, usedPrefix, command }) => {
-  const target = m.quoted
+  const target = m.quoted || (m.isViewOnce ? m : null)
 
-  // 1. GUARD — tampilkan panduan bila tidak membalas pesan.
+  // 1. GUARD — tampilkan panduan bila tidak membalas atau mengirim pesan sekali lihat.
   if (!target) {
     return await m.reply(
       `*Buka Pesan Sekali Lihat*\n\n` +
@@ -17,7 +17,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak bila pesan yang dibalas bukan sekali lihat.
+  // 2. VALIDATE — tolak bila pesan target bukan sekali lihat.
   if (!target.isViewOnce) {
     return await m.reply(
       `*Bukan Pesan Sekali Lihat*\n\n` +
@@ -26,14 +26,56 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — ekstrak konten sekali lihat melalui extractor dan cache SQLite.
-  const result = await extractViewOnceMessage(conn, target)
+  // 3. WORK — ekstrak konten sekali lihat melalui cache, SQLite, CRMDB, atau fallback PDO.
+  const outcome = await extractViewOnceSafe(conn, target)
+  if (!outcome.ok) {
+    if (outcome.code === 'WITHHELD_BY_WHATSAPP') {
+      return await m.reply(
+        `*Media Sekali Lihat Dibatasi WhatsApp*\n\n` +
+        `Server WhatsApp hanya mengirimkan placeholder kosong (\`unavailable\`) ke perangkat tertaut sehingga media aslinya tidak pernah diterima bot.\n\n` +
+        `*Detail:*\n` +
+        `- Status : \`Diblokir sisi server/pengirim WhatsApp\`\n` +
+        `- Catatan : \`Hanya bisa dibuka langsung di ponsel utama\``
+      )
+    }
+
+    if (outcome.code === 'EMPTY_BUFFER') {
+      return await m.reply(
+        `*Media Sekali Lihat Kosong*\n\n` +
+        `Unduhan dari server WhatsApp menghasilkan berkas \`0 byte\` atau payload telah dibersihkan sebelum sempat diunduh.`
+      )
+    }
+
+    if (outcome.code === 'UNSUPPORTED') {
+      return await m.reply(
+        `*Format Sekali Lihat Tidak Didukung*\n\n` +
+        `${outcome.message}`
+      )
+    }
+
+    return await m.reply(
+      `*Konten Sekali Lihat Tidak Tersedia*\n\n` +
+      `${outcome.message}\n\n` +
+      `*Penyebab Umum:*\n` +
+      `- Server WhatsApp menahan payload untuk perangkat tertaut (\`unavailable\`)\n` +
+      `- Pesan dikirim sebelum bot menyala atau tautan media sudah kedaluwarsa`
+    )
+  }
+
+  const result = outcome.result
 
   // 4. DELIVER — kirim media hasil ekstraksi dalam kualitas HD.
   if (result.mediaType === 'text') {
     return await m.reply(
       `*Teks Sekali Lihat*\n\n` +
       `${result.text}`
+    )
+  }
+
+  if (result.mediaType !== 'text' && (!Buffer.isBuffer(result.buffer) || result.buffer.length === 0)) {
+    return await m.reply(
+      `*Media Sekali Lihat Kosong*\n\n` +
+      `Buffer media hasil ekstraksi bernilai kosong (\`0 byte\`).`
     )
   }
 

@@ -2,7 +2,13 @@ import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 import logger from './utils/logger.js'
 import store from './utils/store.js'
 import { executePlugin } from './utils/errorHandler.js'
-import { smsg, getConfig, cacheViewOnceMessage } from './utils/myfunction.js'
+import {
+  smsg,
+  getConfig,
+  cacheViewOnceMessage,
+  isUnavailableViewOnceStub,
+  recordUnavailableViewOnce
+} from './utils/myfunction.js'
 import { evaluateIncomingAccess } from './utils/accessManager.js'
 
 const BOT_START_TIME = Date.now()
@@ -164,10 +170,14 @@ export async function handleMessages(sock, rawM, plugins) {
   const config = getConfig()
 
   // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD, NON-BLOCKING) ────────────────────
-  // Skip empty <unavailable type="view_once"> ciphertext stubs so no noisy cache errors log.
-  if (m.isViewOnce && rawM.message && Object.keys(rawM.message).length > 0) {
-    if (msgId) store.markMessageProcessed(chat, msgId, true)
-    void cacheIncomingViewOnce(sock, rawM, m)
+  // Record <unavailable type="view_once"> stubs for clear diagnostics, and cache real payloads
+  // without locking `store.markMessageProcessed` so captioned `!rvo` commands still execute.
+  if (m.isViewOnce) {
+    if (isUnavailableViewOnceStub(rawM)) {
+      recordUnavailableViewOnce(rawM)
+    } else if (rawM.message && Object.keys(rawM.message).length > 0) {
+      void cacheIncomingViewOnce(sock, rawM, m)
+    }
   }
 
   const msgTimestamp = extractTimestampMs(rawM.messageTimestamp)

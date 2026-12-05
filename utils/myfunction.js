@@ -14,6 +14,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import store from './store.js'
+import crmstore from './crmstore.js'
 
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -127,16 +128,138 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
   return Buffer.concat(chunks)
 }
 
-// ─── VIEW-ONCE EXTRACTOR (ELAINA-BAILEYS ExtracViewOnceMessageTYPE + SQLITE) ─
-// Uses upstream ExtracViewOnceMessageTYPE per socket with SQLite write-through
-// persistence (survives restarts) and extended type support for all view-once types:
-// text, image, video, audio, ptv (video note), document, and sticker.
+// ─── VIEW-ONCE EXTRACTOR (MULTI-LAYER CACHE + SQLITE + CRMDB + PDO FALLBACK) ──
 const VIEWONCE_TTL = 60 * 60 * 1000 // 1 hour (RAM layer per socket)
 const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000 // 24 hours (SQLite layer)
+const MAX_UNAVAILABLE_TRACKED = 5000
+const MAX_HASH_SNAPSHOTS = 1000
+const PDO_RESEND_WAIT_MS = 2500
+
 const EXTRA_VIEWONCE_MEDIA = {
   ptvMessage: { mediaType: 'ptv', downloadType: 'video' },
   documentMessage: { mediaType: 'document', downloadType: 'document' },
   stickerMessage: { mediaType: 'sticker', downloadType: 'sticker' }
+}
+
+const unavailableViewOnceIds = new Set()
+const viewOnceInFlight = new Map()
+const viewOnceHashSnapshots = new Map()
+const pdoAttemptedIds = new Set()
+
+export class ViewOnceError extends Error {
+  constructor(message, code = 'UNAVAILABLE') {
+    super(message)
+    this.name = 'ViewOnceError'
+    this.code = code
+  }
+}
+
+function toSafeBuffer(value) {
+  if (!value) return undefined
+  if (Buffer.isBuffer(value)) return value
+  if (value instanceof Uint8Array) return Buffer.from(value)
+  if (typeof value === 'string') {
+    try {
+      return Buffer.from(value, 'base64')
+    } catch {
+      return undefined
+    }
+  }
+  if (value?.type === 'Buffer') {
+    if (typeof value.data === 'string') return Buffer.from(value.data, 'base64')
+    if (Array.isArray(value.data)) return Buffer.from(value.data)
+  }
+  if (typeof value === 'object') {
+    const keys = Object.keys(value)
+    if (keys.length > 0 && keys.every((k) => /^\d+$/.test(k))) {
+      return Buffer.from(keys.sort((a, b) => Number(a) - Number(b)).map((k) => Number(value[k])))
+    }
+  }
+  return undefined
+}
+
+function normalizeMediaBinaryFields(node) {
+  if (!node || typeof node !== 'object') return node
+  for (const field of ['mediaKey', 'fileSha256', 'fileEncSha256', 'jpegThumbnail', 'scansSidecar', 'midQualityFileSha256']) {
+    if (node[field] !== undefined && node[field] !== null) {
+      const buf = toSafeBuffer(node[field])
+      if (buf && buf.length > 0) node[field] = buf
+    }
+  }
+  return node
+}
+
+function sha256Hex(value) {
+  const buf = toSafeBuffer(value)
+  return buf?.length ? crypto.createHash('sha256').update(buf).digest('hex') : ''
+}
+
+function collectMediaLookupKeys(input) {
+  const content = getMessageContent(input)
+  if (!content || typeof content !== 'object') return []
+  const keys = []
+  for (const k of ['imageMessage', 'videoMessage', 'audioMessage', 'ptvMessage', 'documentMessage', 'stickerMessage']) {
+    const node = content[k]
+    if (!node || typeof node !== 'object') continue
+    const fileHash = sha256Hex(node.fileSha256)
+    if (fileHash) keys.push(`file:${fileHash}`)
+    const encHash = sha256Hex(node.fileEncSha256)
+    if (encHash) keys.push(`enc:${encHash}`)
+    const thumbHash = sha256Hex(node.jpegThumbnail)
+    if (thumbHash) keys.push(`thumb:${thumbHash}`)
+  }
+  return keys
+}
+
+function rememberHashSnapshot(input, result) {
+  if (!result) return
+  for (const lookupKey of collectMediaLookupKeys(input)) {
+    viewOnceHashSnapshots.set(lookupKey, { ...result, cachedAt: Date.now() })
+    if (viewOnceHashSnapshots.size > MAX_HASH_SNAPSHOTS) {
+      const oldest = viewOnceHashSnapshots.keys().next().value
+      viewOnceHashSnapshots.delete(oldest)
+    }
+  }
+}
+
+function findHashSnapshot(input) {
+  const now = Date.now()
+  for (const lookupKey of collectMediaLookupKeys(input)) {
+    const entry = viewOnceHashSnapshots.get(lookupKey)
+    if (!entry) continue
+    if (now - entry.cachedAt >= VIEWONCE_TTL) {
+      viewOnceHashSnapshots.delete(lookupKey)
+      continue
+    }
+    return entry
+  }
+  return null
+}
+
+function trackUnavailableKey(key) {
+  if (!key) return
+  unavailableViewOnceIds.add(key)
+  if (unavailableViewOnceIds.size > MAX_UNAVAILABLE_TRACKED) {
+    const oldest = unavailableViewOnceIds.values().next().value
+    unavailableViewOnceIds.delete(oldest)
+  }
+}
+
+export function recordUnavailableViewOnce(rawMessage) {
+  if (!isUnavailableViewOnceStub(rawMessage)) return false
+  const id = rawMessage?.key?.id
+  if (!id) return false
+  const chat = rawMessage?.key?.remoteJid || ''
+  trackUnavailableKey(id)
+  if (chat) trackUnavailableKey(`${chat}:${id}`)
+  return true
+}
+
+export function isKnownUnavailableViewOnce(id, chat = '') {
+  if (!id) return false
+  if (unavailableViewOnceIds.has(id)) return true
+  if (chat && unavailableViewOnceIds.has(`${chat}:${id}`)) return true
+  return false
 }
 
 // Detects WhatsApp <unavailable type="view_once"> ciphertext stubs (introduced in elaina-baileys 4ed00f9)
@@ -171,12 +294,15 @@ class LocalViewOnceExtractor {
 
   async #read(input) {
     if (isUnavailableViewOnceStub(input)) {
-      throw new Error('Konten sekali lihat tidak diteruskan oleh server WhatsApp ke perangkat tertaut (placeholder tidak tersedia).')
+      throw new ViewOnceError(
+        'Konten sekali lihat tidak dikirim oleh server WhatsApp ke perangkat tertaut (placeholder unavailable).',
+        'WITHHELD_BY_WHATSAPP'
+      )
     }
 
     const content = getMessageContent(input)
     if (!content || typeof content !== 'object' || Object.keys(content).length === 0) {
-      throw new Error('Konten sekali lihat tidak tersedia atau sudah kedaluwarsa.')
+      throw new ViewOnceError('Konten sekali lihat tidak tersedia atau sudah kedaluwarsa.', 'MISSING_POINTERS')
     }
 
     const info = {
@@ -196,22 +322,40 @@ class LocalViewOnceExtractor {
     }
     const typeKey = Object.keys(allTypes).find((k) => content?.[k])
     if (!typeKey) {
-      throw new Error('Konten sekali lihat tidak tersedia atau format media tidak didukung.')
+      throw new ViewOnceError('Konten sekali lihat tidak tersedia atau format media tidak didukung.', 'UNSUPPORTED')
     }
 
     const { mediaType, downloadType } = allTypes[typeKey]
-    const node = content[typeKey]
+    const node = normalizeMediaBinaryFields({ ...content[typeKey] })
     if (!node.directPath && !node.url) {
-      throw new Error('Media sekali lihat tidak memiliki tautan unduhan (directPath/URL kosong).')
+      const code = isKnownUnavailableViewOnce(input?.key?.id, info.chat)
+        ? 'WITHHELD_BY_WHATSAPP'
+        : 'MISSING_POINTERS'
+      throw new ViewOnceError(
+        code === 'WITHHELD_BY_WHATSAPP'
+          ? 'Server WhatsApp menahan media sekali lihat untuk perangkat tertaut (placeholder unavailable).'
+          : 'Media sekali lihat tidak memiliki tautan unduhan (directPath/URL kosong).',
+        code
+      )
+    }
+    if (!node.mediaKey || node.mediaKey.length === 0) {
+      throw new ViewOnceError(
+        'Kunci dekripsi media sekali lihat (mediaKey) tidak tersedia.',
+        'MISSING_POINTERS'
+      )
     }
 
     const stream = await this.#download(node, downloadType)
     const chunks = []
     for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+    const buffer = Buffer.concat(chunks)
+    if (!buffer || buffer.length === 0) {
+      throw new ViewOnceError('Hasil unduhan media sekali lihat kosong (0 byte).', 'EMPTY_BUFFER')
+    }
 
     return {
       mediaType,
-      buffer: Buffer.concat(chunks),
+      buffer,
       mimetype: node.mimetype || undefined,
       caption: node.caption || '',
       fileName: node.fileName || node.title || undefined,
@@ -226,28 +370,40 @@ class LocalViewOnceExtractor {
     const result = await this.#read(input)
     const key = this.#cacheKey(input)
     if (key) this.#cache.set(key, { ...result, cachedAt: Date.now() })
+    rememberHashSnapshot(input, result)
     return result
   }
 
   get(input) {
     const key = this.#cacheKey(input)
-    if (!key) return null
-    const entry = this.#cache.get(key)
-    if (!entry) return null
-    if (Date.now() - entry.cachedAt >= this.#ttl) {
-      this.#cache.delete(key)
-      return null
+    if (key) {
+      const entry = this.#cache.get(key)
+      if (entry) {
+        if (Date.now() - entry.cachedAt < this.#ttl) return entry
+        this.#cache.delete(key)
+      }
     }
-    return entry
+    const id = input?.key?.id
+    if (id) {
+      const suffix = `:${id}`
+      const now = Date.now()
+      for (const [k, entry] of this.#cache) {
+        if (k.endsWith(suffix) && now - entry.cachedAt < this.#ttl) {
+          return entry
+        }
+      }
+    }
+    return null
   }
 
   async extract(input) {
     const cached = this.get(input)
     if (cached) return cached
-    if (!detectViewOnce(input)) throw new Error('Pesan yang dipilih bukan pesan sekali lihat.')
+    if (!detectViewOnce(input)) throw new ViewOnceError('Pesan yang dipilih bukan pesan sekali lihat.', 'NOT_VIEW_ONCE')
     const result = await this.#read(input)
     const key = this.#cacheKey(input)
     if (key) this.#cache.set(key, { ...result, cachedAt: Date.now() })
+    rememberHashSnapshot(input, result)
     return result
   }
 
@@ -272,14 +428,18 @@ const activeExtractors = new Set()
 const sqliteViewOnceStoreAdapter = {
   async loadMessage(id, jid) {
     if (!id) return null
-    const raw = (jid ? await store.loadMessage(jid, id) : undefined) || (await store.loadMessageById(id))
+    const raw =
+      (jid ? await store.loadMessage(jid, id) : undefined) ||
+      (await store.loadMessageById(id)) ||
+      crmstore.loadMessage(id, jid)?.message ||
+      crmstore.loadMessageById(id)?.message
     if (!raw) return null
     const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(raw) : raw
     return { key: { id, remoteJid: jid || '' }, message: hydrated }
   },
   async loadMessageById(id) {
     if (!id) return null
-    const raw = await store.loadMessageById(id)
+    const raw = (await store.loadMessageById(id)) || crmstore.loadMessageById(id)?.message
     if (!raw) return null
     const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(raw) : raw
     return { key: { id }, message: hydrated }
@@ -319,12 +479,15 @@ async function readExtendedViewOnce(input) {
   if (!extraKey) return null
 
   const { mediaType, downloadType } = EXTRA_VIEWONCE_MEDIA[extraKey]
-  const node = content[extraKey]
+  const node = normalizeMediaBinaryFields({ ...content[extraKey] })
   if (!node.directPath && !node.url) {
-    throw new Error('View-once media has no directPath or URL')
+    throw new ViewOnceError('Media sekali lihat tidak memiliki tautan unduhan (directPath/URL kosong).', 'MISSING_POINTERS')
   }
 
   const buffer = await downloadMedia({ [extraKey]: node }, downloadType)
+  if (!buffer || buffer.length === 0) {
+    throw new ViewOnceError('Hasil unduhan media sekali lihat kosong (0 byte).', 'EMPTY_BUFFER')
+  }
   return {
     mediaType,
     buffer,
@@ -339,26 +502,52 @@ async function readExtendedViewOnce(input) {
 }
 
 export async function cacheViewOnceMessage(sock, rawMessage) {
-  if (!rawMessage || !detectViewOnce(rawMessage) || isUnavailableViewOnceStub(rawMessage)) return null
+  if (!rawMessage) return null
+  if (isUnavailableViewOnceStub(rawMessage)) {
+    recordUnavailableViewOnce(rawMessage)
+    return null
+  }
+  if (!detectViewOnce(rawMessage)) return null
 
-  const extractor = getViewOnceExtractor(sock)
-  let result = null
+  const msgId = rawMessage.key?.id
+  const chat = rawMessage.key?.remoteJid || ''
+  const flightKey = msgId ? `${chat}:${msgId}` : null
+  if (flightKey && viewOnceInFlight.has(flightKey)) {
+    return await viewOnceInFlight.get(flightKey)
+  }
 
+  const work = (async () => {
+    const extractor = getViewOnceExtractor(sock)
+    let result = null
+
+    try {
+      // Extract directly for self-sent/linked-device view-once as well as incoming view-once.
+      result = rawMessage?.key?.fromMe
+        ? await extractor.extract(rawMessage)
+        : await extractor.cacheIncoming(rawMessage)
+    } catch (err) {
+      result = await readExtendedViewOnce(rawMessage)
+      if (!result) throw err
+    }
+
+    if (result && msgId) {
+      store.saveViewOnce(msgId, result)
+      rememberHashSnapshot(rawMessage, result)
+    }
+
+    return result
+  })()
+
+  if (flightKey) {
+    viewOnceInFlight.set(flightKey, work)
+  }
   try {
-    // Extract directly for self-sent/linked-device view-once as well as incoming view-once.
-    result = rawMessage?.key?.fromMe
-      ? await extractor.extract(rawMessage)
-      : await extractor.cacheIncoming(rawMessage)
-  } catch (err) {
-    result = await readExtendedViewOnce(rawMessage)
-    if (!result) throw err
+    return await work
+  } finally {
+    if (flightKey && viewOnceInFlight.get(flightKey) === work) {
+      viewOnceInFlight.delete(flightKey)
+    }
   }
-
-  if (result && rawMessage.key?.id) {
-    store.saveViewOnce(rawMessage.key.id, result)
-  }
-
-  return result
 }
 
 async function extractFromSingleSource(extractor, source) {
@@ -373,17 +562,116 @@ async function extractFromSingleSource(extractor, source) {
   }
 }
 
+async function loadStoredRawMessage(chatJid, stanzaId) {
+  if (!stanzaId) return null
+  const jidVariants = chatJid ? store.getAllAliases(chatJid) : ['']
+
+  for (const jid of jidVariants) {
+    const fromStore = jid ? await store.loadMessage(jid, stanzaId) : undefined
+    if (fromStore) return fromStore
+  }
+  const fromStoreById = await store.loadMessageById(stanzaId)
+  if (fromStoreById) return fromStoreById
+
+  for (const jid of jidVariants) {
+    const fromCrm = jid ? crmstore.loadMessage(stanzaId, jid) : null
+    if (fromCrm?.message) return fromCrm.message
+  }
+  const fromCrmById = crmstore.loadMessageById(stanzaId)
+  if (fromCrmById?.message) return fromCrmById.message
+
+  return null
+}
+
+async function requestViewOnceViaPdo(sock, target, extractor) {
+  const stanzaId = target?.key?.id
+  const chatJid = target?.key?.remoteJid || target?.chat
+  if (!sock?.ev || typeof sock.sendPeerDataOperationMessage !== 'function' || !stanzaId || !chatJid) {
+    return null
+  }
+  if (pdoAttemptedIds.has(stanzaId)) {
+    return null
+  }
+  pdoAttemptedIds.add(stanzaId)
+  if (pdoAttemptedIds.size > 500) {
+    pdoAttemptedIds.delete(pdoAttemptedIds.values().next().value)
+  }
+
+  return await new Promise((resolve) => {
+    let settled = false
+    const finish = (val) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      sock.ev.off('messages.upsert', onUpsert)
+      resolve(val)
+    }
+
+    const onUpsert = async ({ messages }) => {
+      if (!Array.isArray(messages)) return
+      for (const msg of messages) {
+        if (msg?.key?.id !== stanzaId || !msg?.message || Object.keys(msg.message).length === 0) continue
+        try {
+          const extracted = await extractFromSingleSource(extractor, msg)
+          if (extracted) {
+            store.saveViewOnce(stanzaId, extracted)
+            rememberHashSnapshot(msg, extracted)
+            finish(extracted)
+            return
+          }
+        } catch {}
+      }
+    }
+
+    const timer = setTimeout(() => finish(null), PDO_RESEND_WAIT_MS)
+    timer.unref?.()
+    sock.ev.on('messages.upsert', onUpsert)
+
+    const participant = target.key?.participant || target.sender || undefined
+    const cleanKey = {
+      remoteJid: chatJid,
+      fromMe: Boolean(target.key?.fromMe),
+      id: stanzaId,
+      ...(chatJid.endsWith('@g.us') && participant ? { participant } : {})
+    }
+
+    sock
+      .sendPeerDataOperationMessage({
+        placeholderMessageResendRequest: [{ messageKey: cleanKey }],
+        peerDataOperationRequestType: proto.Message.PeerDataOperationRequestType.PLACEHOLDER_MESSAGE_RESEND
+      })
+      .catch(() => finish(null))
+  })
+}
+
 export async function extractViewOnceMessage(sock, target) {
-  if (!target) throw new Error('No view-once target message provided')
+  if (!target) throw new ViewOnceError('Target pesan sekali lihat tidak ditemukan.', 'MISSING_POINTERS')
 
   const extractor = getViewOnceExtractor(sock)
+  const stanzaId = target?.key?.id
+  const chatJid = target?.key?.remoteJid || target?.chat || ''
 
-  // Layer 1: Per-socket ExtracViewOnceMessageTYPE RAM cache
+  // Wait if background pre-caching for this exact message is still in flight.
+  if (stanzaId) {
+    const flightKey = `${chatJid}:${stanzaId}`
+    const pending = viewOnceInFlight.get(flightKey)
+    if (pending) {
+      try {
+        const awaited = await pending
+        if (awaited) return awaited
+      } catch {}
+    }
+  }
+
+  // Layer 1: Per-socket RAM cache
   const fromRam = extractor.get(target)
   if (fromRam) return fromRam
 
+  // Layer 1B: Hash snapshot recovery (fileSha256 / fileEncSha256 / thumbnailHash)
+  const fromHash = findHashSnapshot(target)
+  if (fromHash) return fromHash
+
   // Layer 2: Persistent SQLite viewonce table (survives restarts & LID/PN JID differences)
-  const stanzaId = target?.key?.id
   if (stanzaId) {
     const fromDb = store.getViewOnce(stanzaId)
     if (fromDb && Date.now() - fromDb.cachedAt <= VIEWONCE_DB_TTL) {
@@ -396,17 +684,13 @@ export async function extractViewOnceMessage(sock, target) {
     const extracted = await extractFromSingleSource(extractor, target)
     if (extracted && stanzaId) {
       store.saveViewOnce(stanzaId, extracted)
+      rememberHashSnapshot(target, extracted)
     }
     return extracted
   } catch (directErr) {
-    // Layer 4: Recover full original message (with directPath/url/mediaKey) from SQLite messages table
-    // when WhatsApp stripped media pointers from contextInfo.quotedMessage.
+    // Layer 4: Recover full original message from SQLite store / CRMDB across all PN/LID JID aliases
     if (stanzaId) {
-      const chatJid = target?.key?.remoteJid || target?.chat || ''
-      const storedRaw =
-        (chatJid ? await store.loadMessage(chatJid, stanzaId) : undefined) ||
-        (await store.loadMessageById(stanzaId))
-
+      const storedRaw = await loadStoredRawMessage(chatJid, stanzaId)
       if (storedRaw) {
         const hydrated = proto?.Message?.fromObject ? proto.Message.fromObject(storedRaw) : storedRaw
         const recovered = {
@@ -416,15 +700,55 @@ export async function extractViewOnceMessage(sock, target) {
           sender: target.sender || null,
           chat: chatJid || null
         }
-        const extracted = await extractFromSingleSource(extractor, recovered)
-        if (extracted) {
-          store.saveViewOnce(stanzaId, extracted)
-          return extracted
-        }
+        try {
+          const extracted = await extractFromSingleSource(extractor, recovered)
+          if (extracted) {
+            store.saveViewOnce(stanzaId, extracted)
+            rememberHashSnapshot(recovered, extracted)
+            return extracted
+          }
+        } catch {}
       }
     }
 
+    // Layer 5: Attempt a brief Peer Data Operation placeholder resend from Primary Phone if available
+    const fromPdo = await requestViewOnceViaPdo(sock, target, extractor)
+    if (fromPdo) {
+      return fromPdo
+    }
+
+    if (stanzaId && isKnownUnavailableViewOnce(stanzaId, chatJid)) {
+      throw new ViewOnceError(
+        'Server WhatsApp tidak mengirimkan payload media sekali lihat ini ke perangkat tertaut (placeholder unavailable).',
+        'WITHHELD_BY_WHATSAPP'
+      )
+    }
+
     throw directErr
+  }
+}
+
+/**
+ * Extracts view-once content returning structured contextual errors for expected
+ * WhatsApp restrictions / missing payloads while rethrowing unexpected runtime faults.
+ */
+export async function extractViewOnceSafe(sock, target) {
+  try {
+    const result = await extractViewOnceMessage(sock, target)
+    return { ok: true, result }
+  } catch (err) {
+    if (err instanceof ViewOnceError) {
+      return { ok: false, code: err.code, message: err.message }
+    }
+    const msg = String(err?.message || err || '')
+    if (/403|404|410|gone|expired|no valid directpath|media.*kosong/i.test(msg)) {
+      return {
+        ok: false,
+        code: 'MISSING_POINTERS',
+        message: 'Media sekali lihat sudah kedaluwarsa di server CDN WhatsApp atau tautannya tidak tersedia.'
+      }
+    }
+    throw err
   }
 }
 
@@ -876,39 +1200,41 @@ const VIEW_ONCE_MEDIA_KEYS = [
   'stickerMessage'
 ]
 
+const CONTAINER_WRAPPER_KEYS = [
+  'ephemeralMessage',
+  'spoilerMessage',
+  'documentWithCaptionMessage',
+  'associatedChildMessage',
+  'deviceSentMessage',
+  'editedMessage',
+  'groupMentionedMessage',
+  'limitSharingMessage',
+  'botInvokeMessage',
+  'botForwardedMessage'
+]
+
 export function detectViewOnce(rawMessage) {
   if (!rawMessage || typeof rawMessage !== 'object') return false
   if (rawMessage.key?.isViewOnce === true || rawMessage.isViewOnce === true) return true
 
-  let cur = rawMessage.message || rawMessage.msg || rawMessage
+  let cur = rawMessage.message || rawMessage.msg || rawMessage.fakeObj?.message || rawMessage
   if (!cur || typeof cur !== 'object') return false
 
   // Fast structural traversal across all view-once and container wrappers (zero JSON.stringify overhead).
-  for (let depth = 0; depth < 10 && cur && typeof cur === 'object'; depth++) {
+  for (let depth = 0; depth < 12 && cur && typeof cur === 'object'; depth++) {
     if (cur.viewOnceMessage || cur.viewOnceMessageV2 || cur.viewOnceMessageV2Extension) {
       return true
     }
-    if (cur.ephemeralMessage?.message) {
-      cur = cur.ephemeralMessage.message
-      continue
+    let unwrapped = false
+    for (let i = 0; i < CONTAINER_WRAPPER_KEYS.length; i++) {
+      const next = cur[CONTAINER_WRAPPER_KEYS[i]]?.message
+      if (next && typeof next === 'object') {
+        cur = next
+        unwrapped = true
+        break
+      }
     }
-    if (cur.documentWithCaptionMessage?.message) {
-      cur = cur.documentWithCaptionMessage.message
-      continue
-    }
-    if (cur.associatedChildMessage?.message) {
-      cur = cur.associatedChildMessage.message
-      continue
-    }
-    if (cur.deviceSentMessage?.message) {
-      cur = cur.deviceSentMessage.message
-      continue
-    }
-    if (cur.editedMessage?.message) {
-      cur = cur.editedMessage.message
-      continue
-    }
-    break
+    if (!unwrapped) break
   }
 
   for (let i = 0; i < VIEW_ONCE_MEDIA_KEYS.length; i++) {
@@ -923,25 +1249,29 @@ export function detectViewOnce(rawMessage) {
 
 export function getMessageContent(rawMessage) {
   if (!rawMessage) return null
-  let content = rawMessage.message || rawMessage.msg || rawMessage
+  let content = rawMessage.message || rawMessage.msg || rawMessage.fakeObj?.message || rawMessage
 
   let depth = 0
-  while (depth < 10) {
-    if (content?.ephemeralMessage?.message) {
-      content = content.ephemeralMessage.message
-    } else if (content?.viewOnceMessage?.message) {
-      content = content.viewOnceMessage.message
-    } else if (content?.viewOnceMessageV2?.message) {
-      content = content.viewOnceMessageV2.message
-    } else if (content?.viewOnceMessageV2Extension?.message) {
-      content = content.viewOnceMessageV2Extension.message
-    } else if (content?.documentWithCaptionMessage?.message) {
-      content = content.documentWithCaptionMessage.message
-    } else if (content?.associatedChildMessage?.message) {
-      content = content.associatedChildMessage.message
-    } else {
-      break
+  while (depth < 12 && content && typeof content === 'object') {
+    const viewOnceInner =
+      content.viewOnceMessage?.message ||
+      content.viewOnceMessageV2?.message ||
+      content.viewOnceMessageV2Extension?.message
+    if (viewOnceInner) {
+      content = viewOnceInner
+      depth++
+      continue
     }
+    let unwrapped = false
+    for (let i = 0; i < CONTAINER_WRAPPER_KEYS.length; i++) {
+      const next = content[CONTAINER_WRAPPER_KEYS[i]]?.message
+      if (next && typeof next === 'object') {
+        content = next
+        unwrapped = true
+        break
+      }
+    }
+    if (!unwrapped) break
     depth++
   }
 
@@ -1000,11 +1330,19 @@ export function smsg(sock, m) {
     const quotedType = getContentType(quotedRaw) || Object.keys(quotedRaw || {})[0]
     const quotedIsViewOnce =
       detectViewOnce(context.quotedMessage) ||
-      Boolean(context.stanzaId && getViewOnceCache(context.stanzaId, sock, m.chat))
+      Boolean(
+        context.stanzaId &&
+          (getViewOnceCache(context.stanzaId, sock, m.chat) ||
+            isKnownUnavailableViewOnce(context.stanzaId, m.chat))
+      )
+
+    const quotedSender = jidNormalizedUser(context.participant || m.chat)
+    const botAliasSet = new Set(store.getAllAliases(botJid, botLid))
+    const quotedFromMe = Boolean(quotedSender && botAliasSet.has(quotedSender))
 
     const quotedKeyObj = {
       remoteJid: m.chat,
-      fromMe: jidNormalizedUser(context.participant) === botJid,
+      fromMe: quotedFromMe,
       id: context.stanzaId,
       participant: context.participant
     }
@@ -1012,12 +1350,15 @@ export function smsg(sock, m) {
     m.quoted = {
       key: quotedKeyObj,
       chat: m.chat,
-      sender: jidNormalizedUser(context.participant),
+      sender: quotedSender,
       senderNumber: context.participant ? context.participant.replace(/[^0-9]/g, '') : '',
       msg: quotedRaw,
       fakeObj: { key: quotedKeyObj, message: context.quotedMessage },
       type: quotedType,
       isViewOnce: quotedIsViewOnce,
+      isUnavailableViewOnce: Boolean(
+        context.stanzaId && isKnownUnavailableViewOnce(context.stanzaId, m.chat)
+      ),
       text:
         quotedRaw?.conversation ||
         quotedRaw?.extendedTextMessage?.text ||
@@ -1073,9 +1414,14 @@ export default {
   downloadMedia,
   fetchBuffer,
   safeFetch,
+  ViewOnceError,
+  isUnavailableViewOnceStub,
+  recordUnavailableViewOnce,
+  isKnownUnavailableViewOnce,
   getViewOnceExtractor,
   cacheViewOnceMessage,
   extractViewOnceMessage,
+  extractViewOnceSafe,
   cacheViewOnce,
   getViewOnceCache,
   pruneViewOnceCache

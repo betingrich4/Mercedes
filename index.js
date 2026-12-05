@@ -144,6 +144,8 @@ async function startWorker() {
     pruneViewOnceCache,
     detectViewOnce,
     cacheViewOnceMessage,
+    isUnavailableViewOnceStub,
+    recordUnavailableViewOnce,
     getViewOnceExtractor,
     invalidateConfigCache
   } = myfunctionMod
@@ -566,7 +568,9 @@ async function startWorker() {
       if (type !== 'notify') {
         for (let i = 0; i < messages.length; i++) {
           const m = messages[i]
-          if (m?.message && detectViewOnce(m)) {
+          if (isUnavailableViewOnceStub(m)) {
+            recordUnavailableViewOnce(m)
+          } else if (m?.message && detectViewOnce(m)) {
             cacheViewOnceMessage(sock, m).catch(() => {})
           }
         }
