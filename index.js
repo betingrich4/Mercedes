@@ -102,6 +102,8 @@ async function startWorker() {
     installCompanionPlatformHook,
     getConfiguredDeviceProfile,
     getCompanionProfileConfig,
+    detectAccountProfile,
+    saveCompanionHint,
     isSmbAndroidHookSupported
   } = companionPlatformMod
   installCompanionPlatformHook()
@@ -351,7 +353,7 @@ async function startWorker() {
   process.on('SIGTERM', () => gracefulShutdown(0))
 
   // ─── SOCKET CORE POWERED BY HARDENED SQLITE STORE ───────────────────────────
-  async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, profileId = 'auto') {
+  async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, profileId = 'auto', autoToggleOnRetry = false) {
     if (isGracefulShutdown) return null
 
     const connSeq = ++activeConnSeq
@@ -361,7 +363,7 @@ async function startWorker() {
     }
 
     const activeProfile = getCompanionProfileConfig(profileId, state.creds)
-    if (state.creds && !state.creds.companionProfile && activeProfile.id !== 'web') {
+    if (state.creds && activeProfile.id !== 'web') {
       state.creds.companionProfile = activeProfile.id
     }
     if (activeProfile.id === 'smb_android' && !isSmbAndroidHookSupported()) {
@@ -508,6 +510,11 @@ async function startWorker() {
           activeMarkSocketConnected()
         }
         const botJid = jidNormalizedUser(sock.user.id)
+        saveCompanionHint({
+          platform: state.creds?.platform || null,
+          companionProfile: activeProfile.id,
+          phoneNumber: botJid.split('@')[0].split(':')[0]
+        })
         logger.connected(botJid)
         logger.success(`habNoir Core ready with [${plugins.size}] mounted plugins (concurrent mode).`)
         store.pruneSessionKeys().catch(() => {})
@@ -569,13 +576,24 @@ async function startWorker() {
           try {
             await credsSaveQueue
             const freshAuth = await store.getAuthState()
+            let nextProfileId = profileId
+            if (
+              autoToggleOnRetry &&
+              !isAuthCredsComplete(freshAuth.state.creds) &&
+              !isRestartRequired &&
+              (profileId === 'android' || profileId === 'smb_android')
+            ) {
+              nextProfileId = profileId === 'android' ? 'smb_android' : 'android'
+              logger.warn(`Pairing did not complete under ${profileId}. Switching companion profile to ${nextProfileId}...`)
+            }
             await connectToWhatsApp(
               freshAuth.state,
               freshAuth.saveCreds,
               freshAuth.clearAuth,
               authMethod,
               phoneNumber,
-              profileId
+              nextProfileId,
+              autoToggleOnRetry
             )
           } catch (reconnErr) {
             logger.error('Reconnect Failure', reconnErr)
@@ -683,34 +701,17 @@ async function startWorker() {
 
   let authMethod = null
   let phoneNumber = ''
-  let selectedProfile = getConfiguredDeviceProfile()
+  const configuredProfile = getConfiguredDeviceProfile()
+  let selectedProfile = configuredProfile
+  let autoToggleOnRetry = false
 
   const isAlreadyRegistered = isAuthCredsComplete(state.creds)
 
   if (!isAlreadyRegistered) {
     logger.info('Authentication credentials required.')
-
-    if (selectedProfile === 'auto') {
-      console.log('  Select WhatsApp companion profile:\n')
-      console.log('  [1] WhatsApp Biasa     ── Android Companion (Support Pairing & View-Once)')
-      console.log('  [2] WhatsApp Business  ── SMB Android Companion (Support Pairing & View-Once)')
-      console.log('  [3] Web Browser        ── Chrome Desktop (Stabil, tanpa View-Once)\n')
-
-      let profileChoice = null
-      while (!['1', '2', '3'].includes(profileChoice)) {
-        profileChoice = (await promptInput('❯ Select companion profile [1/2/3]: ')).trim()
-      }
-      selectedProfile = profileChoice === '1'
-        ? 'android'
-        : profileChoice === '2'
-          ? 'smb_android'
-          : 'web'
-      console.log('')
-    }
-
     console.log('  Select initialization protocol:\n')
-    console.log('  [1] Pairing Code   ── 8-character pairing code')
-    console.log('  [2] QR Code        ── Visual terminal QR matrix\n')
+    console.log('  [1] Pairing Code   ── 8-character pairing code (Auto Regular/Business)')
+    console.log('  [2] QR Code        ── Visual terminal QR matrix (Web Browser)\n')
 
     while (!['1', '2'].includes(authMethod)) {
       authMethod = (await promptInput('❯ Select method [1/2]: ')).trim()
@@ -730,7 +731,23 @@ async function startWorker() {
         }
         break
       }
+
+      if (selectedProfile === 'auto') {
+        autoToggleOnRetry = true
+        logger.process('Detecting WhatsApp account type (Regular / Business)...')
+        const detected = await detectAccountProfile({ phoneNumber })
+        selectedProfile = detected.profile
+        const typeLabel = detected.accountType === 'business'
+          ? 'WhatsApp Business'
+          : 'WhatsApp Regular'
+        const nameHint = detected.displayName ? ` (${detected.displayName})` : ''
+        logger.info(`Account Detected ➜ ${typeLabel}${nameHint} [source: ${detected.source}]`)
+      }
+
       logger.process('Negotiating pairing code allocation...\n')
+    } else if (selectedProfile === 'auto') {
+      selectedProfile = 'web'
+      logger.info('QR Code Mode ➜ Using Web Browser profile (Chrome Desktop)')
     }
   }
 
@@ -740,7 +757,15 @@ async function startWorker() {
     initialUpdateInfo: startupVersionCheck?.info || null
   })
 
-  await connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, selectedProfile)
+  await connectToWhatsApp(
+    state,
+    saveCreds,
+    clearAuth,
+    authMethod,
+    phoneNumber,
+    selectedProfile,
+    autoToggleOnRetry
+  )
 }
 
 if (process.env.__MARIMO_WORKER !== '1' && process.env.MARIMO_NO_SUPERVISOR !== '1') {

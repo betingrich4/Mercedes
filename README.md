@@ -2,7 +2,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v1.8.5                                           │
+│  Marimo ── v1.9.0                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
 │  Built on Elaina-Baileys Modernized Socket Architecture     │
 └─────────────────────────────────────────────────────────────┘
@@ -26,7 +26,7 @@ Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top
 
 | Feature | Technical Description |
 |---|---|
-| Dual Connection Gateway | Supports 8-character pairing codes (hardened with handshake-ready triggering, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and terminal-rendered QR codes. |
+| Dual Connection Gateway | Supports 8-character pairing codes (auto-detecting WhatsApp Regular `android` vs Business `smb_android` companion profiles, hardened with handshake-ready triggering, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and direct Web Browser (`Chrome Desktop`) terminal QR codes. |
 | Recode-Safe Version Checker & Auto-Updater (`!update`) | Checks GitHub releases on startup and periodically, detects locally recoded files via Git blob SHA-1 (Git & non-Git ZIP installs), supports `safe`, `merge` (3-way), and `core` strategies, smart-merges `config.json` & `package.json`, locks custom paths via `ignoreFiles`/`.updateignore`, validates syntax with `node --check`, and creates automatic rollback snapshots (`.marimo-backups/`). |
 | Automatic Hot Reload | Built-in foreground supervisor + recursive watcher (`utils/hotreload.js`) reloads `plugins/**`, `handler.js`, and `config.json` live with zero disconnect, and gracefully restarts on core `index.js` / `utils/**` edits after `node --check`. |
 | Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), and in-flight deduplicated group metadata caching. |
@@ -35,7 +35,7 @@ Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top
 | Forensic Call Debugger (`!calldebug`) | Non-root Linked Device `CB:call` interceptor (`utils/calldebug.js`) that captures call signaling, decodes binary `<te>`/`<te2>` IPv4/IPv6 endpoints, classifies Meta/TURN relays vs peer IPs with geolocation, persists history in SQLite, and dispatches a single consolidated post-call report to self-chat (default `off`, toggle via `!calldebug on/off`). |
 | Native HD Media & Auto-MP3 Downloaders | TikTok (`!tt`) and zero-CAPTCHA Instagram (`!ig`) downloaders automatically deliver HD videos/photos (`{ hd: true }`) along with `MP3` audio (when available), plus optional `mp3`/`mp4` modes. |
 | Adaptive Zero-Freeze Sticker & Audio Sticker Engine | Fast 6-frame complexity & CRT-scanline/VHS-noise probe encodes full-canvas animated WebP strictly within WhatsApp Mobile limits (`≤ 840 KB`, `≤ 260 frames`, 0 seams) paired with 64k Opus + 32-bar waveform for `!sa`. |
-| Deep View-Once Extractor (`!rvo`) | Powered by `ExtracViewOnceMessageTYPE` + SQLite write-through persistence across all 7 View-Once types (text, image, video, audio, video note, document, sticker). |
+| Deep View-Once Extractor (`!rvo`) | Powered by Android / SMB Android companion delivery, `ExtracViewOnceMessageTYPE`, `spoilerMessage` unwrapping, PDO resend fallback, and `BufferJSON` SQLite write-through persistence across all 7 View-Once types (text, image, video, audio, video note, document, sticker). |
 | Channel Push (`!pushch`) | Publishes text, HD media, documents, PTT voice notes, and static/animated/Lottie/audio stickers directly to admin-managed WhatsApp Channels. |
 | Zero-Delay CDN Media Relay | Caches pre-uploaded CDN tokens in RAM (`prepareWAMessageMedia` + `relayMessage`) for instant `!menu` and `!stats` delivery. |
 | Live Photo / Motion Photo (`!fotolive`) | Converts short videos into native WhatsApp Motion Photos (ImgVid) encoded at H.264 `crf 17` 30fps + `192k` AAC. |
@@ -65,6 +65,7 @@ marimo/
 │   ├── accessManager.js       # Unified PN↔LID identity, duration/target validator & incoming access gate
 │   ├── calldebug.js           # Raw CB:call forensic interceptor, binary IP decoder & single post-call reporter
 │   ├── offlineSync.js         # Multi-batch offline_batch drainer & top-level <status> ACK resilience guard
+│   ├── companionPlatform.js   # Auto Regular/Business detector, Android/SMB Android ESM hook & profile resolver
 │   ├── pairingGuard.js        # Pairing code stanza guard & incomplete-pairing auth integrity helpers
 │   ├── updater.js             # Recode-safe version checker, 3-way updater, smart config/pkg merger & rollback engine
 │   ├── hotreload.js           # Automatic file watcher (instant reload + safe core restart + updater suspend hook)
@@ -129,7 +130,8 @@ Edit `config.json` to match your setup:
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.8.5",
+  "botVersion": "1.9.0",
+  "deviceProfile": "auto",
   "ownerNumbers": [
     "628138174768"
   ],

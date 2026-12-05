@@ -838,3 +838,64 @@ This release resolves a critical pairing code timeout bug caused by an upstream 
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v1.9.0 ✧
+› Auto-Detected Android/SMB Companion Pairing, Web QR Mode & Hardened View-Once Release / `elaina-baileys` `802175c` (`v1.4.12`) Sync, `SMB_ANDROID` ESM Hook, `BufferJSON` Store Persistence & Pre-Auth Version Gate
+
+This release resolves View-Once media stripping caused by web-class companion fanout (`view_once_unavailable_fanout`) by introducing Android and WhatsApp Business (`SMB_ANDROID`) companion linking with 8-character Pairing Code support, automatic Regular vs Business account detection, clean Web Browser fallback for QR mode, hardened `BufferJSON` View-Once persistence with PDO resend fallback, and a blocking pre-auth startup version check.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Auto-Detect Android & SMB Android Companion Profiles + Web QR Mode (`utils/companionPlatform.js`, `utils/pairingGuard.js`, `index.js`, `config.json`)
+    › In-Memory `SMB_ANDROID` Companion Hook (`utils/companionPlatform.js`):
+      - Installed a lightweight Node `module.registerHooks` ESM load hook before `@rexxhayanasi/elaina-baileys` imports so `validate-connection.js` emits `UserAgent.Platform.SMB_ANDROID` with `webInfo` and `DeviceProps.ANDROID_PHONE` when linking WhatsApp Business accounts, without modifying any files inside `node_modules`.
+      - Added `config.json -> deviceProfile` supporting `auto` *(default)*, `android`, `smb_android`, and `web`.
+    › Android Pairing Code Platform Normalization (`utils/pairingGuard.js`):
+      - Normalized `companion_platform_id` (`9` / `0` ➔ `1`) inside `link_code_companion_reg` stanzas when using Android browser tuples so 8-character Pairing Codes succeed without `[500] bad-request` rejections on both `android` and `smb_android` profiles.
+    › Automatic Account Detection & Dual Auth Routing (`index.js`, `utils/companionPlatform.js`):
+      - Added `detectAccountProfile()` using `https://wa.me/<phone>` OpenGraph metadata (`Business Account` / `Akun Bisnis` vs regular Messenger) with a `4.5s` fail-safe timeout and `database/companion-hint.json` persistence.
+      - `[1] Pairing Code` *(with `deviceProfile: "auto"`)* automatically detects whether the target phone uses WhatsApp Regular (`android`) or WhatsApp Business (`smb_android`) before allocating the pairing code, and automatically switches `android` ↔ `smb_android` on retry if pairing fails before completion.
+      - `[2] QR Code` *(with `deviceProfile: "auto"`)* routes directly to the `web` (`Chrome Desktop`) profile without external probing or companion switching.
+
+[+] 2. View-Once Extraction Hardening, `BufferJSON` Persistence & PDO Fallback (`utils/myfunction.js`, `utils/store.js`, `handler.js`, `plugins/tools/rvo.js`)
+    › Synced `@rexxhayanasi/elaina-baileys` to `802175c` (`v1.4.12`):
+      - Updated WA Web client revision to `1057286283` with upstream `spoilerMessage` + View-Once handling (`ed81016`) and pairing stanza alignment (`f45a339`).
+    › `BufferJSON` SQLite Serialization (`utils/store.js`):
+      - Switched message serialization and revival in `utils/store.js` to `proto.Message.fromObject` + `BufferJSON` replacer/reviver with `reviveLegacyBuffers()`, preventing `mediaKey`, `fileSha256`, and `fileEncSha256` buffers from turning into `null` on SQLite round-trips.
+    › Multi-Layer View-Once Recovery & Pre-Cache Fixes (`utils/myfunction.js`, `handler.js`, `plugins/tools/rvo.js`):
+      - Added `spoilerMessage` unwrapping, `viewOnceInFlight` deduplication, `fileSha256`/`thumbnailHash` snapshot matching, `crmstore` fallback lookup, `recordUnavailableViewOnce()`, PDO `PLACEHOLDER_MESSAGE_RESEND` fallback requests, and `extractViewOnceSafe()`.
+      - Removed premature `store.markMessageProcessed(..., true)` locking in `handler.js` during incoming View-Once pre-caching so command dispatch and `!rvo` replies are never skipped.
+      - Updated `plugins/tools/rvo.js` with clear contextual notices distinguishing web-companion server strips from recoverable payloads.
+
+[+] 3. Pre-Auth Startup Version Check & Deferred Owner Notification (`index.js`, `utils/updater.js`)
+    › Blocking Pre-Auth Update Check:
+      - Added `runStartupVersionCheck()` so the startup version check completes before the interactive `[1] Pairing Code` / `[2] QR Code` authentication prompt appears (guarded by an `8s` timeout and single retry).
+      - Added `skipInitialCheck: true` and `onSocketConnected()` to `startUpdateWatcher()` so available-update owner notifications are delivered cleanly once the WhatsApp socket connects.
+
+[+] 4. Documentation & Acknowledgements (`README.md`, `CHANGELOG.md`)
+    › Updated `README.md` with `deviceProfile` configuration schema, `utils/companionPlatform.js` architecture entry, View-Once/companion feature highlights, bumped `1.9.0` badges/banners, and added `Elen` to Acknowledgements.
+
+✧ File Modification Matrix (v1.8.5 vs v1.9.0) ✧
+
+› package.json & config.json        ➔ Bumped version to `1.9.0`; added `"deviceProfile": "auto"`; synced `@rexxhayanasi/elaina-baileys` to `v1.4.12` (`802175c`).
+› index.js                          ➔ Added pre-auth `runStartupVersionCheck()`, auto-detect Pairing Code vs direct Web QR routing, `android` ↔ `smb_android` retry failover, and `companion-hint.json` persistence.
+› ./utils/companionPlatform.js      ➔ NEW: `SMB_ANDROID` ESM load hook (`module.registerHooks`), `wa.me` OpenGraph Business/Regular detector, companion hint persistence, and profile resolver.
+› ./utils/pairingGuard.js           ➔ Added `companion_platform_id` normalization (`9`/`0` ➔ `1`) for Android/SMB Android Pairing Code stanzas.
+› ./utils/store.js                  ➔ Upgraded message persistence to `BufferJSON` replacer/reviver with legacy buffer revival.
+› ./utils/myfunction.js             ➔ Added `spoilerMessage` unwrapping, `viewOnceInFlight` dedup, hash-based snapshot matching, `crmstore` & PDO resend fallbacks, and `extractViewOnceSafe()`.
+› ./utils/updater.js                ➔ Added startup pre-auth version check mode and deferred socket-ready owner notification hook.
+› handler.js                        ➔ Fixed incoming View-Once pre-cache processing lock before command dispatch.
+› ./plugins/tools/rvo.js            ➔ Upgraded contextual View-Once error/unavailability notices and companion profile diagnostics.
+› README.md & CHANGELOG.md          ➔ Bumped version to `1.9.0`, added `Elen` to Acknowledgements, documented `deviceProfile`, and appended v1.9.0 release notes.
+
+✧ Metadata ✧
+
+› Version : 1.9.0
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ 802175c / v1.4.12)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir
