@@ -29,20 +29,27 @@ const handler = async (m, { conn, usedPrefix, command }) => {
   // 3. WORK — ekstrak konten sekali lihat melalui cache, SQLite, CRMDB, atau fallback PDO.
   const outcome = await extractViewOnceSafe(conn, target)
   if (!outcome.ok) {
+    const activeProfile = outcome.profile
+    const profileHint = activeProfile && !activeProfile.supportsViewOnce
+      ? `\n\n*Profil Sesi Saat Ini:* \`${activeProfile.id}\` (${activeProfile.label})\nUntuk menerima payload View-Once di WhatsApp, re-pair ulang sesi menggunakan profil \`android\` (WA Biasa) atau \`smb_android\` (WA Business).`
+      : ''
+
     if (outcome.code === 'WITHHELD_BY_WHATSAPP') {
       return await m.reply(
         `*Media Sekali Lihat Dibatasi WhatsApp*\n\n` +
         `Server WhatsApp hanya mengirimkan placeholder kosong (\`unavailable\`) ke perangkat tertaut sehingga media aslinya tidak pernah diterima bot.\n\n` +
         `*Detail:*\n` +
         `- Status : \`Diblokir sisi server/pengirim WhatsApp\`\n` +
-        `- Catatan : \`Hanya bisa dibuka langsung di ponsel utama\``
+        `- Catatan : \`Hanya bisa dibuka langsung di ponsel utama\`` +
+        profileHint
       )
     }
 
     if (outcome.code === 'EMPTY_BUFFER') {
       return await m.reply(
         `*Media Sekali Lihat Kosong*\n\n` +
-        `Unduhan dari server WhatsApp menghasilkan berkas \`0 byte\` atau payload telah dibersihkan sebelum sempat diunduh.`
+        `Unduhan dari server WhatsApp menghasilkan berkas \`0 byte\` atau payload telah dibersihkan sebelum sempat diunduh.` +
+        profileHint
       )
     }
 
@@ -58,7 +65,8 @@ const handler = async (m, { conn, usedPrefix, command }) => {
       `${outcome.message}\n\n` +
       `*Penyebab Umum:*\n` +
       `- Server WhatsApp menahan payload untuk perangkat tertaut (\`unavailable\`)\n` +
-      `- Pesan dikirim sebelum bot menyala atau tautan media sudah kedaluwarsa`
+      `- Pesan dikirim sebelum bot menyala atau tautan media sudah kedaluwarsa` +
+      profileHint
     )
   }
 

@@ -96,6 +96,16 @@ async function promptInput(questionText) {
 async function startWorker() {
   installConsoleNoiseFilter()
 
+  // Register ESM companion platform hook BEFORE loading @rexxhayanasi/elaina-baileys.
+  const companionPlatformMod = await import('./utils/companionPlatform.js')
+  const {
+    installCompanionPlatformHook,
+    getConfiguredDeviceProfile,
+    getCompanionProfileConfig,
+    isSmbAndroidHookSupported
+  } = companionPlatformMod
+  installCompanionPlatformHook()
+
   const [
     baileysMod,
     pinoMod,
@@ -156,8 +166,6 @@ async function startWorker() {
   const { registerUpdaterRuntimeHooks, runStartupVersionCheck, startUpdateWatcher } = updaterMod
   const ffmpeg = ffmpegMod.default
   const ffmpegPath = ffmpegPathMod.default
-
-  const BROWSER_CONFIG = ['Mac OS', 'Chrome', '14.4.1']
 
   // Hot-swappable handler references (updated in-process whenever handler.js changes)
   let activeHandleMessages = handlerMod.handleMessages
@@ -343,7 +351,7 @@ async function startWorker() {
   process.on('SIGTERM', () => gracefulShutdown(0))
 
   // ─── SOCKET CORE POWERED BY HARDENED SQLITE STORE ───────────────────────────
-  async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber) {
+  async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, profileId = 'auto') {
     if (isGracefulShutdown) return null
 
     const connSeq = ++activeConnSeq
@@ -351,6 +359,15 @@ async function startWorker() {
       teardownSocket(activeSock)
       activeSock = null
     }
+
+    const activeProfile = getCompanionProfileConfig(profileId, state.creds)
+    if (state.creds && !state.creds.companionProfile && activeProfile.id !== 'web') {
+      state.creds.companionProfile = activeProfile.id
+    }
+    if (activeProfile.id === 'smb_android' && !isSmbAndroidHookSupported()) {
+      logger.warn('SMB Android hook requires Node.js >= 22.15; falling back to standard Android companion header.')
+    }
+    logger.info(`Companion Profile ➜ ${activeProfile.label}`)
 
     const pinoLogger = pino({ level: 'silent' })
 
@@ -360,7 +377,8 @@ async function startWorker() {
         keys: makeCacheableSignalKeyStore(state.keys, pinoLogger)
       },
       logger: pinoLogger,
-      browser: BROWSER_CONFIG,
+      browser: activeProfile.browser,
+      companionPlatform: activeProfile.companionPlatform,
       markOnlineOnConnect: true,
       generateHighQualityLinkPreview: true,
       linkPreviewImageThumbnailWidth: 640,
@@ -389,9 +407,9 @@ async function startWorker() {
 
     activeSock = sock
 
-    // Fix upstream Baileys >100 offline_batch stall, un-acked <status> stanzas, and 9f318cd pairing code bug
+    // Fix upstream Baileys >100 offline_batch stall, un-acked <status> stanzas, and Android/9f318cd pairing code bugs
     sock.__offlineSyncCleanup = bindOfflineSyncGuard(sock).cleanup
-    const pairingGuard = bindPairingCodeGuard(sock, { browser: BROWSER_CONFIG, logger })
+    const pairingGuard = bindPairingCodeGuard(sock, { browser: activeProfile.browser, logger })
     let pairingFallbackTimer = null
     sock.__pairingGuardCleanup = () => {
       if (pairingFallbackTimer) {
@@ -478,6 +496,10 @@ async function startWorker() {
 
       if (connection === 'open') {
         reconnectAttempt = 0
+        if (state.creds && !state.creds.companionProfile && activeProfile.id !== 'web') {
+          state.creds.companionProfile = activeProfile.id
+          credsSaveQueue = credsSaveQueue.then(() => saveCreds()).catch(() => {})
+        }
         if (reconnectTimer) {
           clearTimeout(reconnectTimer)
           reconnectTimer = null
@@ -552,7 +574,8 @@ async function startWorker() {
               freshAuth.saveCreds,
               freshAuth.clearAuth,
               authMethod,
-              phoneNumber
+              phoneNumber,
+              profileId
             )
           } catch (reconnErr) {
             logger.error('Reconnect Failure', reconnErr)
@@ -660,11 +683,31 @@ async function startWorker() {
 
   let authMethod = null
   let phoneNumber = ''
+  let selectedProfile = getConfiguredDeviceProfile()
 
   const isAlreadyRegistered = isAuthCredsComplete(state.creds)
 
   if (!isAlreadyRegistered) {
     logger.info('Authentication credentials required.')
+
+    if (selectedProfile === 'auto') {
+      console.log('  Select WhatsApp companion profile:\n')
+      console.log('  [1] WhatsApp Biasa     ── Android Companion (Support Pairing & View-Once)')
+      console.log('  [2] WhatsApp Business  ── SMB Android Companion (Support Pairing & View-Once)')
+      console.log('  [3] Web Browser        ── Chrome Desktop (Stabil, tanpa View-Once)\n')
+
+      let profileChoice = null
+      while (!['1', '2', '3'].includes(profileChoice)) {
+        profileChoice = (await promptInput('❯ Select companion profile [1/2/3]: ')).trim()
+      }
+      selectedProfile = profileChoice === '1'
+        ? 'android'
+        : profileChoice === '2'
+          ? 'smb_android'
+          : 'web'
+      console.log('')
+    }
+
     console.log('  Select initialization protocol:\n')
     console.log('  [1] Pairing Code   ── 8-character pairing code')
     console.log('  [2] QR Code        ── Visual terminal QR matrix\n')
@@ -697,7 +740,7 @@ async function startWorker() {
     initialUpdateInfo: startupVersionCheck?.info || null
   })
 
-  await connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber)
+  await connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, selectedProfile)
 }
 
 if (process.env.__MARIMO_WORKER !== '1' && process.env.MARIMO_NO_SUPERVISOR !== '1') {

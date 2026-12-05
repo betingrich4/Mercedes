@@ -74,13 +74,20 @@ export function bindPairingCodeGuard(sock, options = {}) {
     .call(sock.requestPairingCode)
     .includes(BROKEN_UPSTREAM_MARKER)
 
-  if (!needsStanzaFix) {
-    return { patched: false, cleanup: () => {} }
-  }
-
   const browser = Array.isArray(options.browser) && options.browser.length >= 2
     ? options.browser
     : ['Mac OS', 'Chrome', '14.4.1']
+  const rawPlatformId = String(getCompanionPlatformId(browser) || '1')
+  const needsAndroidPlatformFix = rawPlatformId === '9' || rawPlatformId === '0'
+
+  if (!needsStanzaFix && !needsAndroidPlatformFix) {
+    return { patched: false, cleanup: () => {} }
+  }
+
+  const effectivePlatformId = needsAndroidPlatformFix ? '1' : rawPlatformId
+  const effectivePlatformDisplay = needsAndroidPlatformFix
+    ? `Chrome (${browser[0] || 'Android'})`
+    : `${browser[1]} (${browser[0]})`
   const pairingCodeTimeoutMs = Number(options.pairingCodeTimeoutMs) || DEFAULT_PAIRING_TIMEOUT_MS
   const log = options.logger || null
   const originalCancel = typeof sock.cancelPairingCode === 'function'
@@ -218,12 +225,12 @@ export function bindPairingCodeGuard(sock, options = {}) {
               {
                 tag: 'companion_platform_id',
                 attrs: {},
-                content: getCompanionPlatformId(browser)
+                content: effectivePlatformId
               },
               {
                 tag: 'companion_platform_display',
                 attrs: {},
-                content: `${browser[1]} (${browser[0]})`
+                content: effectivePlatformDisplay
               },
               {
                 tag: 'link_code_pairing_nonce',

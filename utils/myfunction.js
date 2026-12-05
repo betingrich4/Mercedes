@@ -15,6 +15,7 @@ import { promisify } from 'node:util'
 import ffmpegPath from 'ffmpeg-static'
 import store from './store.js'
 import crmstore from './crmstore.js'
+import { describeActiveSessionProfile } from './companionPlatform.js'
 
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
@@ -733,19 +734,21 @@ export async function extractViewOnceMessage(sock, target) {
  * WhatsApp restrictions / missing payloads while rethrowing unexpected runtime faults.
  */
 export async function extractViewOnceSafe(sock, target) {
+  const profile = describeActiveSessionProfile(sock)
   try {
     const result = await extractViewOnceMessage(sock, target)
-    return { ok: true, result }
+    return { ok: true, result, profile }
   } catch (err) {
     if (err instanceof ViewOnceError) {
-      return { ok: false, code: err.code, message: err.message }
+      return { ok: false, code: err.code, message: err.message, profile }
     }
     const msg = String(err?.message || err || '')
     if (/403|404|410|gone|expired|no valid directpath|media.*kosong/i.test(msg)) {
       return {
         ok: false,
         code: 'MISSING_POINTERS',
-        message: 'Media sekali lihat sudah kedaluwarsa di server CDN WhatsApp atau tautannya tidak tersedia.'
+        message: 'Media sekali lihat sudah kedaluwarsa di server CDN WhatsApp atau tautannya tidak tersedia.',
+        profile
       }
     }
     throw err
