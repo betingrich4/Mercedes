@@ -1,3 +1,8 @@
+/**
+ * @file utils/updater.js
+ * Recode-safe GitHub update checker, 3-way updater, config/package merger, and rollback manager.
+ */
+
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -22,7 +27,7 @@ const BACKUP_ROOT_REL = '.marimo-backups'
 const MANIFEST_REL = path.join('database', 'update-manifest.json')
 const UPDATEIGNORE_REL = '.updateignore'
 
-// Files/directories that the updater must NEVER overwrite or delete raw.
+// Runtime directories and credentials that updates must never overwrite or delete.
 const HARD_PROTECTED_PREFIXES = [
   'database/',
   'data/',
@@ -166,8 +171,7 @@ export function compareSemver(a, b) {
 }
 
 /**
- * Computes Git's exact blob SHA-1 hash for a buffer, normalizing CRLF -> LF for text files
- * so Windows line endings never trigger false-positive recode detection.
+ * Computes Git's blob SHA-1 hash for a buffer, normalizing CRLF to LF for text files.
  */
 export function computeGitBlobSha(buffer, normalizeText = true) {
   let payload = Buffer.isBuffer(buffer) ? buffer : Buffer.from(String(buffer), 'utf8')
@@ -233,7 +237,8 @@ export function loadUserIgnorePatterns(rootDir = process.cwd()) {
 
 export function isUserIgnoredPath(relPath, patterns) {
   const norm = normalizeRelPath(relPath)
-  if (!norm || norm === 'config.json') return false // config.json is smart-merged separately
+  // Config merging handles config.json separately so locking it must not disable config upgrades.
+  if (!norm || norm === 'config.json') return false
   for (const raw of patterns || []) {
     const p = normalizeRelPath(raw)
     if (!p || p === 'config.json') continue
@@ -301,7 +306,7 @@ export async function getLocalGitState(rootDir = process.cwd()) {
     for (const line of statusRes.stdout.split(/\r?\n/)) {
       if (!line || line.length < 4) continue
       const code = line.slice(0, 2)
-      if (code === '??') continue // untracked custom files are NOT recoded tracked files
+      if (code === '??') continue
       let filePart = line.slice(3).trim()
       if (filePart.includes(' -> ')) {
         filePart = filePart.split(' -> ').pop().trim()
@@ -332,7 +337,7 @@ async function fetchWithRetry(url, init, parseAs = 'json', attempts = 3, timeout
             : `Gagal mengunduh berkas (HTTP ${res.status})`
         )
         err.status = res.status
-        // Do not retry deterministic 4xx (except 408/429).
+        // Skip retry backoff on deterministic 4xx client errors except timeouts and rate limits.
         if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
           throw err
         }
@@ -411,8 +416,7 @@ async function checkJsSyntax(absPath) {
 }
 
 /**
- * Deep-merges ONLY missing keys from `remoteObj` into `localObj`, preserving every
- * existing user customization while keeping `botVersion` aligned with the updated release.
+ * Deep-merges missing keys from remote config while preserving user customizations and updating botVersion.
  */
 export function smartMergeConfig(localObj, remoteObj, remoteVersion) {
   const addedKeys = []
@@ -447,8 +451,7 @@ export function smartMergeConfig(localObj, remoteObj, remoteVersion) {
 }
 
 /**
- * Merges upstream package.json while preserving extra custom dependencies and scripts
- * that the user added in their own recode.
+ * Merges upstream package.json updates while keeping custom user dependencies and scripts.
  */
 export function smartMergePackageJson(localPkg, remotePkg) {
   const localDeps = { ...(localPkg?.dependencies || {}) }
@@ -538,7 +541,7 @@ async function attemptThreeWayMerge(localBuf, baseBuf, remoteBuf, rootDir) {
       )
       return { ok: true, merged: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) }
     } catch (err) {
-      // Exit code > 0 means overlapping conflict lines; never write conflict markers to live code.
+      // Never write conflict markers to live runtime files when git merge-file reports overlaps.
       const conflictPreview = err.stdout
         ? Buffer.isBuffer(err.stdout)
           ? err.stdout
@@ -554,8 +557,7 @@ async function attemptThreeWayMerge(localBuf, baseBuf, remoteBuf, rootDir) {
 }
 
 /**
- * Checks local installation against upstream GitHub repository and classifies
- * every changed file into safe, config_merge, locked, recoded_conflict, or skipped_core_mode.
+ * Compares local installation against upstream and classifies updates to protect local recodes.
  */
 export async function checkForUpdates(options = {}) {
   const rootDir = options.rootDir || process.cwd()
@@ -602,7 +604,7 @@ export async function checkForUpdates(options = {}) {
         netOpts
       )
       compareStatus = cmp?.status || null
-      // If user made local commits on their own fork, GitHub reports `diverged` and provides merge_base_commit!
+      // Use GitHub's reported merge base when the user committed on a diverged fork.
       if (cmp?.merge_base_commit?.sha) {
         baseCommitForDiff = cmp.merge_base_commit.sha
       }
@@ -617,8 +619,7 @@ export async function checkForUpdates(options = {}) {
         previousPath: f.previous_filename ? normalizeRelPath(f.previous_filename) : null
       }))
     } catch {
-      // Base commit not known on upstream (e.g. local custom commits on a fork).
-      // Try local git merge-base against origin/upstream branch before falling back to full tree diff.
+      // Fall back to local git merge-base when upstream lacks the forked base commit.
       baseCommitForDiff = null
       if (gitState.isGitRepo) {
         for (const ref of [`upstream/${cfg.branch}`, `origin/${cfg.branch}`]) {
@@ -659,8 +660,7 @@ export async function checkForUpdates(options = {}) {
     }
   }
 
-  // If compare returned no file list (ZIP install or diverged local fork with unknown base commit),
-  // inspect all non-protected files from the remote tree.
+  // Fall back to scanning all non-protected remote tree entries for ZIP installs or unknown history.
   if (upstreamFiles.length === 0 && (semverCmp > 0 || (localCommit && localCommit !== remoteCommit) || !localCommit)) {
     for (const relPath of remoteTreeMap.keys()) {
       if (isHardProtected(relPath)) continue
@@ -740,7 +740,7 @@ export async function checkForUpdates(options = {}) {
       if (baseSha && localSha === baseSha && !gitState.dirtyFiles.has(relPath)) {
         plan.removableFiles.push(relPath)
       } else {
-        // User recoded a file that upstream removed -> keep it safe!
+        // Keep locally modified files even when removed upstream.
         plan.recodedConflicts.push(relPath)
       }
       continue
@@ -758,7 +758,6 @@ export async function checkForUpdates(options = {}) {
       continue
     }
 
-    // Determine whether the user recoded this file locally.
     const isDirty = gitState.dirtyFiles.has(relPath)
     const baseSha = await resolveBaseBlobSha(relPath, {
       baseTreeMap,
@@ -772,7 +771,7 @@ export async function checkForUpdates(options = {}) {
     if (!isDirty && matchesBase) {
       plan.safeUpdate.push(relPath)
     } else {
-      // Either dirty in git, or differs from base commit, or unknown base (ZIP recode safety!) -> treat as recoded!
+      // Treat unknown bases or local divergence conservatively as recoded to avoid data loss.
       plan.recodedConflicts.push(relPath)
     }
   }
@@ -888,13 +887,7 @@ async function restoreFromBackupDir(backupDir, meta, rootDir) {
 }
 
 /**
- * Safely applies upstream updates without destroying local recodes:
- * - Pre-stages all downloads in memory before touching disk
- * - Creates a full snapshot backup for 1-command rollback
- * - Smart-merges config.json & package.json (keeps user settings & custom dependencies)
- * - Skips recoded conflicts (safe mode) or 3-way merges non-overlapping edits (merge mode)
- * - Saves skipped upstream files into `.marimo-backups/<id>/pending/` for manual review
- * - Runs `node --check` on every updated JS file; auto-rolls back if any syntax check fails
+ * Applies verified upstream updates with memory pre-staging, backup snapshots, and syntax gating.
  */
 export async function applyUpdate(options = {}) {
   if (updateInProgress) {
@@ -938,7 +931,7 @@ export async function applyUpdate(options = {}) {
       }
     }
 
-    // Download all needed upstream files into memory BEFORE modifying a single file on disk.
+    // Pre-stage all upstream downloads in RAM before modifying disk state.
     const toDownload = new Set([
       ...plan.safeUpdate,
       ...plan.newFiles,
@@ -961,7 +954,6 @@ export async function applyUpdate(options = {}) {
     )
     await Promise.all(workers)
 
-    // Create backup snapshot
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
     const backupId = `backup-v${localVersion}-to-v${remoteVersion}-${stamp}`
     const backupDir = path.resolve(rootDir, BACKUP_ROOT_REL, backupId)
@@ -996,7 +988,6 @@ export async function applyUpdate(options = {}) {
 
     runtimeHooks.setHotReloadSuspended?.(true)
     try {
-      // 1. Safe updates (unmodified tracked files)
       for (const relPath of plan.safeUpdate) {
         const abs = path.resolve(rootDir, relPath)
         if (fs.existsSync(abs)) {
@@ -1011,7 +1002,6 @@ export async function applyUpdate(options = {}) {
         if (relPath.endsWith('.js')) touchedJsFiles.push(abs)
       }
 
-      // 2. Brand new upstream files
       for (const relPath of plan.newFiles) {
         const abs = path.resolve(rootDir, relPath)
         meta.createdFiles.push(relPath)
@@ -1021,7 +1011,6 @@ export async function applyUpdate(options = {}) {
         if (relPath.endsWith('.js')) touchedJsFiles.push(abs)
       }
 
-      // 3. Recoded files: either skip cleanly (safe/core) or attempt lossless 3-way merge (merge)
       for (const relPath of plan.recodedConflicts) {
         const abs = path.resolve(rootDir, relPath)
         const remoteBuf = downloaded.get(relPath)
@@ -1040,7 +1029,7 @@ export async function applyUpdate(options = {}) {
             copyFileToBackup(abs, backupFilesDir, relPath)
             meta.modifiedFiles.push(relPath)
             fs.writeFileSync(abs, mergeRes.merged)
-            // Verify syntax immediately on merged JS files; if broken, revert this file and save to pending.
+            // Validate merged JavaScript immediately so broken syntax reverts before commit.
             if (relPath.endsWith('.js')) {
               const syn = await checkJsSyntax(abs)
               if (!syn.ok) {
@@ -1071,7 +1060,6 @@ export async function applyUpdate(options = {}) {
         }
       }
 
-      // 4. Removable files (ONLY unmodified files removed upstream)
       for (const relPath of plan.removableFiles) {
         const abs = path.resolve(rootDir, relPath)
         if (!fs.existsSync(abs)) continue
@@ -1081,7 +1069,6 @@ export async function applyUpdate(options = {}) {
         removedFiles.push(relPath)
       }
 
-      // 5. Smart-merge config.json (preserves 100% of user values)
       if (plan.configMerge && downloaded.has('config.json')) {
         const absCfg = path.resolve(rootDir, 'config.json')
         const localCfg = JSON.parse(fs.readFileSync(absCfg, 'utf8'))
@@ -1096,7 +1083,6 @@ export async function applyUpdate(options = {}) {
         }
       }
 
-      // 6. Smart-merge package.json (preserves extra user dependencies)
       if (plan.packageMerge && downloaded.has('package.json')) {
         const absPkg = path.resolve(rootDir, 'package.json')
         const localPkg = JSON.parse(fs.readFileSync(absPkg, 'utf8'))
@@ -1109,7 +1095,6 @@ export async function applyUpdate(options = {}) {
         depsChanged = pkgMerge.depsChanged
       }
 
-      // 7. Syntax verification gate across all updated/added JS files
       for (const absJs of touchedJsFiles) {
         const syn = await checkJsSyntax(absJs)
         if (!syn.ok) {
@@ -1120,11 +1105,9 @@ export async function applyUpdate(options = {}) {
         }
       }
 
-      // Save backup metadata & prune old snapshots
       fs.writeFileSync(path.join(backupDir, 'backup-meta.json'), JSON.stringify(meta, null, 2) + '\n', 'utf8')
       pruneOldBackups(rootDir)
 
-      // 8. Install updated dependencies if package.json dependencies changed
       if (depsChanged) {
         const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
         try {
@@ -1141,7 +1124,6 @@ export async function applyUpdate(options = {}) {
         }
       }
 
-      // 9. Persist updated base manifest so future updates accurately detect recodes
       const existingManifest = readManifest(rootDir) || {}
       const manifestFiles = {}
       for (const [relPath, sha] of check.remoteTreeMap.entries()) {
@@ -1162,7 +1144,6 @@ export async function applyUpdate(options = {}) {
         rootDir
       )
 
-      // Invalidate check cache
       cachedCheck = null
       cachedCheckAt = 0
 
@@ -1203,6 +1184,9 @@ export async function applyUpdate(options = {}) {
   }
 }
 
+/**
+ * Restores backed-up files from the specified or latest snapshot directory.
+ */
 export async function rollbackUpdate(backupId = null, rootDir = process.cwd()) {
   if (updateInProgress) {
     throw new Error('Tidak dapat melakukan rollback saat pembaruan sedang berjalan.')
@@ -1311,10 +1295,7 @@ function buildUpdateAvailableOwnerText(info, cfg) {
 }
 
 /**
- * Runs a blocking startup version check BEFORE showing authentication / pairing prompts.
- * Uses a fast fail-safe timeout (8s, 1 attempt) so offline boots never stall.
- * If `autoApply: true` updates core files, triggers a graceful restart immediately so
- * authentication proceeds on the updated runtime.
+ * Runs the startup version check before interactive authentication prompts.
  */
 export async function runStartupVersionCheck({ rootDir = process.cwd(), timeoutMs = 8000 } = {}) {
   const cfg = getUpdateConfig(rootDir)
@@ -1374,8 +1355,7 @@ export async function runStartupVersionCheck({ rootDir = process.cwd(), timeoutM
 }
 
 /**
- * Starts the periodic background version check watcher (plus deferred owner WhatsApp notification
- * if the startup check detected an update before the socket was connected).
+ * Starts the periodic background update watcher and notifies owners upon socket connect.
  */
 export function startUpdateWatcher({
   getSock,

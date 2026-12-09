@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/chatmanage.js
+ * Owner command to manage groups and chats across blacklist, whitelist, mute, bypass, and sync.
+ */
+
 import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 import store from '../../utils/store.js'
 import {
@@ -92,7 +97,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
 
   const defaultGroupBl = isDefaultGroupBlacklistEnabled()
 
-  // 1. GUARD — tampilkan ringkasan & panduan lengkap bila tanpa subperintah.
+  // 1. Guard: show usage overview and chat access counts when no subcommand is given.
   if (!subCmd) {
     const counts = store.getChatSummaryCounts(defaultGroupBl)
 
@@ -121,7 +126,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — tolak subperintah yang tidak dikenali.
+  // 2. Validate: reject unrecognized subcommands.
   if (!VALID_SUBCMDS.includes(subCmd)) {
     return await m.reply(
       `*Subperintah Tidak Valid*\n\n` +
@@ -133,7 +138,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: DEFAULT BLACKLIST SEMUA GRUP (ON/OFF) ──────────────────────
+  // Subcommand: toggle default group blacklist policy in config.json.
   if (subCmd === 'defaultbl' || subCmd === 'defaultblacklist' || subCmd === 'modegrup') {
     const modeTok = String(subArgs[0] || '').trim().toLowerCase()
     if (!modeTok) {
@@ -172,7 +177,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const globalIndexMap = new Map()
   allChats.forEach((c, idx) => globalIndexMap.set(c.jid, idx + 1))
 
-  // ── SUBPERINTAH: LIST & CARI ────────────────────────────────────────────────
+  // Subcommand: list or search tracked chats and groups with filters.
   if (subCmd === 'list' || subCmd === 'cari' || subCmd === 'search') {
     let filterSpec = LIST_FILTERS.all
     let searchQuery = ''
@@ -284,7 +289,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n').trim())
   }
 
-  // ── SUBPERINTAH: SYNC METADATA GRUP ─────────────────────────────────────────
+  // Subcommand: synchronize single or all participating group metadata from WhatsApp.
   if (subCmd === 'sync') {
     if (subArgs.length === 0) {
       const participating = await conn.groupFetchAllParticipating()
@@ -330,7 +335,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: BYPASS REGISTRASI PER-CHAT ─────────────────────────────────
+  // Subcommand: toggle per-chat registration bypass mode.
   if (subCmd === 'bypass') {
     const firstTok = String(subArgs[0] || '').trim().toLowerCase()
     let targetJid = null
@@ -385,7 +390,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── RESOLVE TARGET CHAT UNTUK INFO / MUTE / UNMUTE / BLACKLIST / UNBLACKLIST ─
+  // 3. Work & 4. Deliver: resolve target chat and execute info, mute, unmute, ban, or allow.
   const allowDurationFirst = subCmd === 'mute' || subCmd === 'blacklist' || subCmd === 'ban'
   const resolved = resolveCommandTarget(m, subArgs, {
     allowCurrentChatFallback: true,
@@ -402,7 +407,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const chatJid = identity.primaryJid
   const chatType = identity.isGroup ? 'group' : 'private'
 
-  // ── SUBPERINTAH: INFO ───────────────────────────────────────────────────────
+  // Subcommand: display detailed group and chat access control status.
   if (subCmd === 'info') {
     const chatRow = store.getChat(chatJid)
     const banRow = store.getBlacklist(chatJid, identity.altJid)
@@ -461,7 +466,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n'))
   }
 
-  // ── SUBPERINTAH: MUTE ───────────────────────────────────────────────────────
+  // Subcommand: mute bot responses in target chat or group.
   if (subCmd === 'mute') {
     let durationMs = 0
     let reasonTokens = resolved.restArgs
@@ -514,7 +519,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: UNMUTE ─────────────────────────────────────────────────────
+  // Subcommand: unmute bot responses in target chat or group.
   if (subCmd === 'unmute') {
     const existing = store.getChat(chatJid)
     if (!existing || existing.muted !== 1) {
@@ -533,7 +538,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: BLACKLIST CHAT TERINTEGRASI ────────────────────────────────
+  // Subcommand: add or update chat/group blacklist entry.
   if (subCmd === 'blacklist' || subCmd === 'ban') {
     let durationMs = 0
     let reasonTokens = resolved.restArgs
@@ -582,7 +587,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: UNBLACKLIST / ALLOW CHAT TERINTEGRASI ──────────────────────
+  // Subcommand: remove chat blacklist and whitelist groups under default-deny mode.
   const outcome = unblacklistTarget(identity)
   if (!outcome.changed) {
     if (outcome.alreadyAllowed) {

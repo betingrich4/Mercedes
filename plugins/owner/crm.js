@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/crm.js
+ * Owner CRM debugging suite for Protobuf inspection, XML stanza extraction, and message replay.
+ */
+
 import { proto } from '@rexxhayanasi/elaina-baileys'
 import crmstore from '../../utils/crmstore.js'
 
@@ -186,7 +191,7 @@ function formatLastChat(rows) {
 const handler = async (m, { conn, text, command, usedPrefix }) => {
   const args = String(text || '').trim().split(/\s+/).filter(Boolean)
 
-  // Subperintah lastchat: tampilkan riwayat pesan dengan #rowid.
+  // Subcommand: list recent CRM-recorded messages with #rowid handles.
   if (command === 'lastchat') {
     if (args[0] && !/^\d+$/.test(args[0])) {
       return await m.reply(
@@ -210,7 +215,7 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     return await m.reply(formatLastChat(rows))
   }
 
-  // Validasi flag opsional bila ada token berawalan "-".
+  // 2. Validate: reject unknown dash-prefixed flags.
   const unknownFlags = args.filter((tok) => tok.startsWith('-') && !VALID_FLAGS.has(tok.toLowerCase()))
   if (unknownFlags.length > 0) {
     return await m.reply(
@@ -258,6 +263,7 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     targetId = row.id
     msgSource = `rowid:#${rowid}`
   } else {
+    // 1. Guard: display CRM debug guide when neither #rowid nor quoted message is given.
     if (!m.quoted) {
       return await m.reply(
         `*CRM Debug Suite*\n\n` +
@@ -293,6 +299,7 @@ const handler = async (m, { conn, text, command, usedPrefix }) => {
     )
   }
 
+  // 3. Work & 4. Deliver: resolve stanza nodes, format payload scripts, and dispatch requested view.
   const messageId = msg.key?.id || targetId
   const rawNode = loadBestNode(crmstore, messageId, chatId, msg)
   const nodeAttrs = getNodeAttributes(rawNode)

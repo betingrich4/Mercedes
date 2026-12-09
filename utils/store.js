@@ -1,3 +1,8 @@
+/**
+ * @file utils/store.js
+ * Tuned SQLite WAL session, identity, group, chat, blacklist, view-once, and RAM cache store.
+ */
+
 import Database from 'better-sqlite3'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -38,7 +43,6 @@ function deserializeMessageJson(raw) {
   return reviveLegacyBuffers(parsed)
 }
 
-// ─── ENSURE TARGET DIRECTORY EXISTS ──────────────────────────────────────────
 const DB_DIR = './database/session'
 if (!fs.existsSync(DB_DIR)) {
   fs.mkdirSync(DB_DIR, { recursive: true })
@@ -46,7 +50,6 @@ if (!fs.existsSync(DB_DIR)) {
 
 const DB_PATH = path.join(DB_DIR, 'session.db')
 
-// ─── INITIALIZE SQLITE DATABASE (TUNED WAL MODE FOR HIGH CONCURRENCY) ─────────
 const db = new Database(DB_PATH)
 db.pragma('journal_mode = WAL')
 db.pragma('synchronous = NORMAL')
@@ -55,7 +58,6 @@ db.pragma('temp_store = MEMORY')
 db.pragma('cache_size = -64000')
 db.pragma('mmap_size = 268435456')
 
-// ─── DDL: SCHEMA DEFINITIONS ──────────────────────────────────────────────────
 db.exec(`
   CREATE TABLE IF NOT EXISTS contacts (
     jid TEXT PRIMARY KEY,
@@ -173,7 +175,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_chats_last_active ON chats(lastActiveAt);
 `)
 
-// Safe idempotent column migrations so existing SQLite databases upgrade with zero data loss.
+/**
+ * Adds a column to an existing SQLite table idempotently without losing prior data.
+ */
 function ensureTableColumn(tableName, columnName, columnDef) {
   const cols = db.prepare(`PRAGMA table_info(${tableName})`).all()
   if (!cols.some((c) => c.name === columnName)) {
@@ -204,7 +208,6 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_blacklist_expires ON blacklist(expiresAt);
 `)
 
-// ─── PREPARED STATEMENTS ──────────────────────────────────────────────────────
 const stmts = {
   upsertContact: db.prepare(`
     INSERT INTO contacts (jid, name, notify, phone, username, updatedAt)
@@ -459,8 +462,86 @@ const stmts = {
   `)
 }
 
-// ─── RETRY COUNTER CACHE (BAILEYS BUFFER GUARD) ──────────────────────────────
+// Bounded LRU RAM caches keep hot group metadata and message lookups off SQLite disk reads.
+const GROUP_META_RAM_MAX = 300
+const GROUP_META_RAM_TTL_MS = 5 * 60 * 1000
+const MSG_RAM_MAX = 2000
+const MSG_RAM_TTL_MS = 30 * 60 * 1000
+
+const groupMetaRamCache = new Map()
+const messageRamCache = new Map()
+const messageByIdRamCache = new Map()
+
+function setBoundedEntry(map, key, value, maxSize) {
+  if (map.has(key)) map.delete(key)
+  else if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value
+    map.delete(oldestKey)
+  }
+  map.set(key, value)
+}
+
+function setGroupMetaRam(groupId, data) {
+  const normId = normalizeJidSafe(groupId)
+  if (!normId || !data) return
+  setBoundedEntry(groupMetaRamCache, normId, { data, ts: Date.now() }, GROUP_META_RAM_MAX)
+}
+
+function getGroupMetaRam(groupId) {
+  const normId = normalizeJidSafe(groupId)
+  if (!normId) return null
+  const entry = groupMetaRamCache.get(normId)
+  if (!entry) return null
+  if (Date.now() - entry.ts > GROUP_META_RAM_TTL_MS) {
+    groupMetaRamCache.delete(normId)
+    return null
+  }
+  return entry.data
+}
+
+function deleteGroupMetaRam(groupId) {
+  const normId = normalizeJidSafe(groupId)
+  if (!normId) return
+  groupMetaRamCache.delete(normId)
+}
+
+function setMessageRam(remoteJid, id, message) {
+  if (!id || !message) return
+  const normJid = remoteJid || ''
+  const now = Date.now()
+  if (normJid) {
+    setBoundedEntry(messageRamCache, `${normJid}:${id}`, { message, ts: now }, MSG_RAM_MAX)
+  }
+  setBoundedEntry(messageByIdRamCache, id, { message, ts: now }, MSG_RAM_MAX)
+}
+
+function getMessageRam(remoteJid, id) {
+  if (!id) return undefined
+  const key = `${remoteJid || ''}:${id}`
+  const entry = messageRamCache.get(key)
+  if (!entry) return undefined
+  if (Date.now() - entry.ts > MSG_RAM_TTL_MS) {
+    messageRamCache.delete(key)
+    return undefined
+  }
+  return entry.message
+}
+
+function getMessageByIdRam(id) {
+  if (!id) return undefined
+  const entry = messageByIdRamCache.get(id)
+  if (!entry) return undefined
+  if (Date.now() - entry.ts > MSG_RAM_TTL_MS) {
+    messageByIdRamCache.delete(id)
+    return undefined
+  }
+  return entry.message
+}
+
 const msgRetryMap = new Map()
+/**
+ * Bounded retry counter cache passed to Baileys to prevent unbounded memory growth.
+ */
 export const msgRetryCounterCache = {
   get: (key) => msgRetryMap.get(key),
   set: (key, value) => {
@@ -474,12 +555,13 @@ export const msgRetryCounterCache = {
   flushAll: () => msgRetryMap.clear()
 }
 
-// ─── PERSISTENT MESSAGE DEDUPLICATION (RAM + SQLITE) ─────────────────────────
-// Survives bot restarts and unstable-network reconnects so previously executed
-// commands are never re-processed when WhatsApp replays queued stanzas.
+// RAM + SQLite deduplication prevents replay of already-executed commands after reconnects.
 const processedMsgSet = new Set()
 const MAX_PROCESSED_KEYS = 5000
 
+/**
+ * Checks whether a message ID was already processed using RAM first and optionally SQLite.
+ */
 export function isMessageProcessed(remoteJid, id, checkDisk = true) {
   if (!id) return false
   const jid = remoteJid || ''
@@ -496,6 +578,9 @@ export function isMessageProcessed(remoteJid, id, checkDisk = true) {
   return false
 }
 
+/**
+ * Records a processed message ID in the bounded RAM set and optionally persists it to SQLite.
+ */
 export function markMessageProcessed(remoteJid, id, persist = true) {
   if (!id) return
   const jid = remoteJid || ''
@@ -511,6 +596,9 @@ export function markMessageProcessed(remoteJid, id, persist = true) {
   } catch {}
 }
 
+/**
+ * Removes old processed-message rows beyond `maxAgeMs` to keep SQLite compact.
+ */
 export function pruneProcessedMessages(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
   try {
     return stmts.deleteOldProcessedMsgs.run(Date.now() - maxAgeMs).changes
@@ -519,7 +607,6 @@ export function pruneProcessedMessages(maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
   }
 }
 
-// ─── IDENTITY ALIAS HELPERS (PN ↔ LID UNIFICATION) ────────────────────────────
 function normalizeJidSafe(jid) {
   if (!jid || typeof jid !== 'string') return ''
   const trimmed = jid.trim()
@@ -604,7 +691,9 @@ function findBlacklistRowByAliases(aliases) {
   return null
 }
 
-// ─── STORE CONTROLLER ─────────────────────────────────────────────────────────
+/**
+ * Primary SQLite + RAM persistence controller for auth state, identities, groups, users, bans, and logs.
+ */
 export const store = {
   db,
   msgRetryCounterCache,
@@ -612,7 +701,6 @@ export const store = {
   markMessageProcessed,
   pruneProcessedMessages,
 
-  // 1. Session Storage via Elaina-Baileys built-in SQLite engine (hardened against incomplete pairing writes)
   getAuthState: async () => {
     const auth = await useSqliteAuthState({ database: db })
     if (migrateLegacyAuthCreds(auth.state.creds)) {
@@ -624,7 +712,7 @@ export const store = {
     return {
       ...auth,
       saveCreds: async () => {
-        // Never persist half-paired credentials (me.id set while registered=false and account missing).
+        // Never persist incomplete mid-pairing credentials (me.id without account).
         if (!canPersistAuthCreds(auth.state.creds)) {
           return
         }
@@ -633,15 +721,12 @@ export const store = {
     }
   },
 
-  // Auto-prune expired messages safely WITHOUT touching live Signal pre-keys.
-  // Deleting pre-keys mid-session breaks Signal decryption and triggers status 500 badSession disconnects.
+  // Never prune live Signal pre-keys mid-session or decryption fails with 500 badSession disconnects.
   pruneSessionKeys: async () => {
     try {
       const threeDaysAgo = Math.floor(Date.now() / 1000) - (3 * 24 * 60 * 60)
       db.prepare('DELETE FROM messages WHERE timestamp < ?').run(threeDaysAgo)
-    } catch {
-      // Ignore background pruning errors
-    }
+    } catch {}
   },
 
   close: () => {
@@ -653,7 +738,6 @@ export const store = {
     } catch {}
   },
 
-  // 2. Bind Socket Events to SQLite tables
   bind: (ev) => {
     ev.on('contacts.upsert', (contacts) => {
       const now = Date.now()
@@ -700,7 +784,6 @@ export const store = {
       tx(updates)
     })
 
-    // Handle WhatsApp username change/delete notifications (elaina-baileys commit 269a149).
     ev.on('username.update', (update) => {
       if (!update?.id) return
       const jid = normalizeJidSafe(update.id)
@@ -733,7 +816,7 @@ export const store = {
       const now = Date.now()
       const tx = db.transaction((list) => {
         for (const m of list) {
-          // Continuously harvest PN <-> LID mappings carried on message keys.
+          // Harvest PN <-> LID mappings carried on message keys.
           if (m?.key) {
             if (m.key.participant && m.key.participantAlt) {
               saveLidPairInternal(m.key.participant, m.key.participantAlt, now)
@@ -742,8 +825,9 @@ export const store = {
               saveLidPairInternal(m.key.remoteJid, m.key.remoteJidAlt, now)
             }
           }
+          if (m?.key?.remoteJid === 'status@broadcast') continue
           if (!m.message) continue
-          // Skip high-frequency protocol/reaction noise to cut SQLite WAL write load in half.
+          // Skip high-frequency protocol and reaction noise to minimize WAL write pressure.
           const keys = Object.keys(m.message)
           if (
             keys.length > 0 &&
@@ -751,6 +835,7 @@ export const store = {
           ) {
             continue
           }
+          setMessageRam(m.key.remoteJid, m.key.id, m.message)
           stmts.insertMessage.run({
             id: m.key.id,
             remoteJid: m.key.remoteJid,
@@ -774,6 +859,7 @@ export const store = {
             metadata: JSON.stringify(g),
             updatedAt: now
           })
+          setGroupMetaRam(g.id, g)
           stmts.upsertChatActivity.run({
             jid: normalizeJidSafe(g.id),
             type: 'group',
@@ -799,6 +885,7 @@ export const store = {
           metadata: JSON.stringify(merged),
           updatedAt: now
         })
+        setGroupMetaRam(g.id, merged)
         stmts.upsertChatActivity.run({
           jid: normalizeJidSafe(g.id),
           type: 'group',
@@ -808,23 +895,36 @@ export const store = {
         })
       }
     })
+
+    ev.on('group-participants.update', ({ id }) => {
+      if (id) deleteGroupMetaRam(id)
+    })
   },
 
-  // 3. Methods for reading data & identity unification
   loadMessage: async (remoteJid, id) => {
+    const ramHit = getMessageRam(remoteJid, id)
+    if (ramHit) return ramHit
     try {
       const row = stmts.getMessage.get(remoteJid, id)
-      return row ? deserializeMessageJson(row.message) : undefined
+      if (!row) return undefined
+      const msg = deserializeMessageJson(row.message)
+      if (msg) setMessageRam(remoteJid, id, msg)
+      return msg
     } catch {
       return undefined
     }
   },
 
   loadMessageById: async (id) => {
+    const ramHit = getMessageByIdRam(id)
+    if (ramHit) return ramHit
     try {
       if (!id) return undefined
       const row = stmts.getMessageById.get(id)
-      return row ? deserializeMessageJson(row.message) : undefined
+      if (!row) return undefined
+      const msg = deserializeMessageJson(row.message)
+      if (msg) setMessageRam('', id, msg)
+      return msg
     } catch {
       return undefined
     }
@@ -901,13 +1001,45 @@ export const store = {
 
   getGroupMetadata: (groupId) => {
     if (!groupId) return null
-    const row = stmts.getGroup.get(normalizeJidSafe(groupId))
+    const normId = normalizeJidSafe(groupId)
+    const ramHit = getGroupMetaRam(normId)
+    if (ramHit) return ramHit
+    const row = stmts.getGroup.get(normId)
     if (!row?.metadata) return null
     try {
-      return JSON.parse(row.metadata)
+      const parsed = JSON.parse(row.metadata)
+      if (parsed) setGroupMetaRam(normId, parsed)
+      return parsed
     } catch {
       return null
     }
+  },
+
+  invalidateGroupMetadata: (groupId) => {
+    if (!groupId) {
+      groupMetaRamCache.clear()
+      return
+    }
+    deleteGroupMetaRam(groupId)
+  },
+
+  pruneRamCaches: () => {
+    const now = Date.now()
+    for (const [k, v] of groupMetaRamCache.entries()) {
+      if (now - v.ts > GROUP_META_RAM_TTL_MS) groupMetaRamCache.delete(k)
+    }
+    for (const [k, v] of messageRamCache.entries()) {
+      if (now - v.ts > MSG_RAM_TTL_MS) messageRamCache.delete(k)
+    }
+    for (const [k, v] of messageByIdRamCache.entries()) {
+      if (now - v.ts > MSG_RAM_TTL_MS) messageByIdRamCache.delete(k)
+    }
+  },
+
+  checkpointWal: () => {
+    try {
+      db.pragma('wal_checkpoint(PASSIVE)')
+    } catch {}
   },
 
   getGroupSubject: (groupId) => {
@@ -919,6 +1051,7 @@ export const store = {
   saveGroupMetadata: (groupId, metadata) => {
     if (!groupId || !metadata) return
     const normId = normalizeJidSafe(groupId)
+    setGroupMetaRam(normId, metadata)
     const now = Date.now()
     try {
       stmts.upsertGroup.run({
@@ -937,7 +1070,6 @@ export const store = {
     } catch {}
   },
 
-  // 4. User Management Methods (PN <-> LID alias-aware)
   registerUser: (jid, name, age, extra = {}) => {
     const now = Date.now()
     const extraAlt = extra?.altJid || (extra?.pn && extra.pn !== jid ? extra.pn : extra?.lid) || null
@@ -1087,7 +1219,7 @@ export const store = {
       byCanonical.set(u.jid, entry)
     }
 
-    // Include blacklisted users that may not yet have a row in users table.
+    // Append blacklisted users who do not yet have a record in the users table.
     for (const ban of activeBans) {
       const aliases = collectIdentityAliases(ban.targetJid, ban.altJid)
       const alreadyTracked = aliases.some((a) => {
@@ -1141,7 +1273,6 @@ export const store = {
     return list
   },
 
-  // 5. Blacklist Management Methods (PN <-> LID alias-aware + auto-expiry)
   addBlacklist: (targetJid, type, reason, durationMs = 0, meta = {}) => {
     const now = Date.now()
     const normalized = normalizeJidSafe(targetJid)
@@ -1160,7 +1291,7 @@ export const store = {
       : (canonicalTarget === pn ? lid : pn) || extraAlt || existing?.altJid || null
     const expiresAt = durationMs > 0 ? now + durationMs : 0
 
-    // Clean up any duplicate alias rows before upserting canonical row.
+    // Remove duplicate alias rows before upserting the canonical target row.
     if (type !== 'chat') {
       for (const alias of aliases) {
         if (alias !== canonicalTarget) {
@@ -1273,7 +1404,6 @@ export const store = {
     return stmts.getBlacklistCount.get(now)?.count || 0
   },
 
-  // 5B. Chat & Group Management Methods
   upsertChatActivity: (jid, { type = null, name = null, isCommand = false } = {}) => {
     if (!jid) return null
     const norm = normalizeJidSafe(jid)
@@ -1443,7 +1573,7 @@ export const store = {
       }
     }
 
-    // Attach active bans & effective default-blacklist state to every entry.
+    // Populate effective ban and default-blacklist state for every tracked chat entry.
     for (const item of merged.values()) {
       if (!item.blacklist) {
         const ban = findBlacklistRowByAliases(
@@ -1525,7 +1655,6 @@ export const store = {
     return stmts.getGroupsCount.get()?.count || 0
   },
 
-  // 6. BMKG Gempa Realtime Alert Subsystem
   setGempaNotify: (chatJid, enabled) => {
     if (!chatJid) return
     const normalized = jidNormalizedUser(chatJid)
@@ -1561,7 +1690,6 @@ export const store = {
     })
   },
 
-  // 7. Persistent View-Once Cache (supports text, image, video, audio, ptv, document, sticker)
   saveViewOnce: (id, payload) => {
     if (!id || !payload) return false
     const mediaType = payload.mediaType || 'image'
@@ -1614,7 +1742,6 @@ export const store = {
     return stmts.deleteViewOnce.run(Date.now() - maxAgeMs).changes
   },
 
-  // 8. Forensic Call Debug Logs
   saveCallLog: (entry) => {
     if (!entry?.callId) return null
     const now = Date.now()

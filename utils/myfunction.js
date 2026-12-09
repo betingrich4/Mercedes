@@ -1,3 +1,8 @@
+/**
+ * @file utils/myfunction.js
+ * Shared config cache, media downloaders, FFmpeg converters, View-Once extractor, and message serializer.
+ */
+
 import * as baileys from '@rexxhayanasi/elaina-baileys'
 const {
   proto,
@@ -20,7 +25,7 @@ import { describeActiveSessionProfile } from './companionPlatform.js'
 const execFilePromise = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
 
-// Ensure elaina-baileys internal spawn('ffmpeg') resolves bundled ffmpeg-static on Windows/Linux.
+// Prepend bundled ffmpeg-static binary directory so internal FFmpeg spawns resolve cleanly.
 if (ffmpegPath) {
   const ffmpegDir = path.dirname(ffmpegPath)
   if (!String(process.env.PATH || '').includes(ffmpegDir)) {
@@ -36,10 +41,16 @@ const DEFAULT_CONFIG = {
 
 let cachedConfig = null
 
+/**
+ * Clears the cached config.json object so the next read loads fresh disk state.
+ */
 export function invalidateConfigCache() {
   cachedConfig = null
 }
 
+/**
+ * Returns the cached config.json object, refreshing from disk when modified or uncached.
+ */
 export function getConfig() {
   if (cachedConfig) return cachedConfig
   try {
@@ -87,12 +98,11 @@ function getBaileysPkgInfo() {
 }
 
 /**
- * Downloads media buffer from message node (handles both raw node and parent wrappers)
+ * Downloads a WhatsApp media buffer from either a raw media node or wrapper object.
  */
 export async function downloadMedia(msgNode, mediaType = 'image') {
   if (!msgNode) throw new Error('No media node provided')
 
-  // Extract deepest media node if still wrapped in parent object
   let target = msgNode
   let cleanType = mediaType.replace('Message', '')
 
@@ -116,7 +126,6 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
     cleanType = 'document'
   }
 
-  // Validate presence of directPath or media URL
   if (!target.directPath && !target.url) {
     throw new Error('No valid directPath or media URL found in target media node')
   }
@@ -129,9 +138,8 @@ export async function downloadMedia(msgNode, mediaType = 'image') {
   return Buffer.concat(chunks)
 }
 
-// ─── VIEW-ONCE EXTRACTOR (MULTI-LAYER CACHE + SQLITE + CRMDB + PDO FALLBACK) ──
-const VIEWONCE_TTL = 60 * 60 * 1000 // 1 hour (RAM layer per socket)
-const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000 // 24 hours (SQLite layer)
+const VIEWONCE_TTL = 60 * 60 * 1000
+const VIEWONCE_DB_TTL = 24 * 60 * 60 * 1000
 const MAX_UNAVAILABLE_TRACKED = 5000
 const MAX_HASH_SNAPSHOTS = 1000
 const PDO_RESEND_WAIT_MS = 2500
@@ -263,8 +271,9 @@ export function isKnownUnavailableViewOnce(id, chat = '') {
   return false
 }
 
-// Detects WhatsApp <unavailable type="view_once"> ciphertext stubs (introduced in elaina-baileys 4ed00f9)
-// where the server intentionally withholds the view-once media payload from companion devices.
+/**
+ * Returns true if WhatsApp withheld the View-Once payload behind an unavailable ciphertext stub.
+ */
 export function isUnavailableViewOnceStub(rawMessage) {
   if (!rawMessage || typeof rawMessage !== 'object') return false
   const msgObj = rawMessage.message || rawMessage.msg
@@ -275,8 +284,9 @@ export function isUnavailableViewOnceStub(rawMessage) {
   return Boolean(rawMessage.key?.isViewOnce || rawMessage.isViewOnce || stubType === ciphertextStub)
 }
 
-// Local View-Once extractor with RAM TTL cache supporting all 7 WhatsApp view-once types
-// (used natively after upstream elaina-baileys commit 5361236 removed extract-view-once.js).
+/**
+ * Local View-Once extractor with bounded RAM cache supporting all seven View-Once media types.
+ */
 class LocalViewOnceExtractor {
   #cache = new Map()
   #ttl
@@ -424,8 +434,7 @@ const ViewOnceExtractorClass = baileys.ExtracViewOnceMessageTYPE || LocalViewOnc
 const socketViewOnceExtractors = new WeakMap()
 const activeExtractors = new Set()
 
-// Adapter matching elaina-baileys ExtracViewOnceMessageTYPE store contract:
-// loadMessage(id, jid) and loadMessageById(id), returning hydrated proto.Message objects.
+// Store adapter matching elaina-baileys ExtracViewOnceMessageTYPE lookup contract.
 const sqliteViewOnceStoreAdapter = {
   async loadMessage(id, jid) {
     if (!id) return null
@@ -471,7 +480,9 @@ export function getViewOnceExtractor(sock) {
   return extractor
 }
 
-// Read non-standard view-once media types (ptv, document, sticker) when not handled by standard text/image/video/audio.
+/**
+ * Extracts View-Once payloads for extended media types (ptv, document, and sticker).
+ */
 async function readExtendedViewOnce(input) {
   const content = getMessageContent(input)
   if (!content || typeof content !== 'object') return null
@@ -502,6 +513,9 @@ async function readExtendedViewOnce(input) {
   }
 }
 
+/**
+ * Downloads and persists an incoming View-Once payload across RAM and SQLite stores.
+ */
 export async function cacheViewOnceMessage(sock, rawMessage) {
   if (!rawMessage) return null
   if (isUnavailableViewOnceStub(rawMessage)) {
@@ -522,7 +536,7 @@ export async function cacheViewOnceMessage(sock, rawMessage) {
     let result = null
 
     try {
-      // Extract directly for self-sent/linked-device view-once as well as incoming view-once.
+      // Extract self-sent View-Once payloads directly without waiting on receive events.
       result = rawMessage?.key?.fromMe
         ? await extractor.extract(rawMessage)
         : await extractor.cacheIncoming(rawMessage)
@@ -645,6 +659,9 @@ async function requestViewOnceViaPdo(sock, target, extractor) {
   })
 }
 
+/**
+ * Recovers a View-Once message across RAM, hash snapshots, SQLite, direct decrypt, CRMDB, and PDO resend.
+ */
 export async function extractViewOnceMessage(sock, target) {
   if (!target) throw new ViewOnceError('Target pesan sekali lihat tidak ditemukan.', 'MISSING_POINTERS')
 
@@ -652,7 +669,7 @@ export async function extractViewOnceMessage(sock, target) {
   const stanzaId = target?.key?.id
   const chatJid = target?.key?.remoteJid || target?.chat || ''
 
-  // Wait if background pre-caching for this exact message is still in flight.
+  // Wait if background pre-caching for this message ID is currently running.
   if (stanzaId) {
     const flightKey = `${chatJid}:${stanzaId}`
     const pending = viewOnceInFlight.get(flightKey)
@@ -664,15 +681,12 @@ export async function extractViewOnceMessage(sock, target) {
     }
   }
 
-  // Layer 1: Per-socket RAM cache
   const fromRam = extractor.get(target)
   if (fromRam) return fromRam
 
-  // Layer 1B: Hash snapshot recovery (fileSha256 / fileEncSha256 / thumbnailHash)
   const fromHash = findHashSnapshot(target)
   if (fromHash) return fromHash
 
-  // Layer 2: Persistent SQLite viewonce table (survives restarts & LID/PN JID differences)
   if (stanzaId) {
     const fromDb = store.getViewOnce(stanzaId)
     if (fromDb && Date.now() - fromDb.cachedAt <= VIEWONCE_DB_TTL) {
@@ -680,7 +694,6 @@ export async function extractViewOnceMessage(sock, target) {
     }
   }
 
-  // Layer 3: Direct extraction from target / quotedMessage
   try {
     const extracted = await extractFromSingleSource(extractor, target)
     if (extracted && stanzaId) {
@@ -689,7 +702,7 @@ export async function extractViewOnceMessage(sock, target) {
     }
     return extracted
   } catch (directErr) {
-    // Layer 4: Recover full original message from SQLite store / CRMDB across all PN/LID JID aliases
+    // Fall back to stored protobufs across PN/LID aliases when payload keys have expired or stripped.
     if (stanzaId) {
       const storedRaw = await loadStoredRawMessage(chatJid, stanzaId)
       if (storedRaw) {
@@ -712,7 +725,7 @@ export async function extractViewOnceMessage(sock, target) {
       }
     }
 
-    // Layer 5: Attempt a brief Peer Data Operation placeholder resend from Primary Phone if available
+    // Last resort: request Peer Data Operation placeholder resend from the primary device.
     const fromPdo = await requestViewOnceViaPdo(sock, target, extractor)
     if (fromPdo) {
       return fromPdo
@@ -730,8 +743,7 @@ export async function extractViewOnceMessage(sock, target) {
 }
 
 /**
- * Extracts view-once content returning structured contextual errors for expected
- * WhatsApp restrictions / missing payloads while rethrowing unexpected runtime faults.
+ * Extracts View-Once media and maps expected WhatsApp availability errors to user-facing messages.
  */
 export async function extractViewOnceSafe(sock, target) {
   const profile = describeActiveSessionProfile(sock)
@@ -948,7 +960,7 @@ export async function probeVideoMetadata(videoBuffer) {
       height = parseInt(dimMatch[2], 10)
     }
 
-    // Account for display rotation metadata (90/-90/270 degrees) on portrait mobile videos.
+    // Swap reported dimensions when smartphone video carries 90 or 270 degree rotation metadata.
     const rotMatch = info.match(/rotation\s+of\s+(-?\d+(?:\.\d+)?)\s+degrees/i) || info.match(/rotate\s*:\s*(-?\d+)/i)
     if (rotMatch && width && height && Math.abs(Math.round(parseFloat(rotMatch[1]))) % 180 === 90) {
       ;[width, height] = [height, width]
@@ -1159,7 +1171,7 @@ export async function prepareLivePhotoMedia(videoBuffer) {
   try {
     fs.writeFileSync(tmpIn, videoBuffer)
 
-    // Re-encode to HD H.264 30fps yuv420p with faststart for crisp WhatsApp Live Photo playback.
+    // Encode as faststart 30fps yuv420p H.264 for reliable WhatsApp Live Photo playback.
     await execFilePromise(FFMPEG_BIN, [
       '-y',
       '-i', tmpIn,
@@ -1223,7 +1235,7 @@ export function detectViewOnce(rawMessage) {
   let cur = rawMessage.message || rawMessage.msg || rawMessage.fakeObj?.message || rawMessage
   if (!cur || typeof cur !== 'object') return false
 
-  // Fast structural traversal across all view-once and container wrappers (zero JSON.stringify overhead).
+  // Traverse nested container and View-Once wrappers directly without JSON serialization overhead.
   for (let depth = 0; depth < 12 && cur && typeof cur === 'object'; depth++) {
     if (cur.viewOnceMessage || cur.viewOnceMessageV2 || cur.viewOnceMessageV2Extension) {
       return true
@@ -1281,6 +1293,9 @@ export function getMessageContent(rawMessage) {
   return normalizeMessageContent(content) || content
 }
 
+/**
+ * Normalizes a raw Baileys WebMessageInfo into an enriched message context with helpers.
+ */
 export function smsg(sock, m) {
   if (!m) return m
 

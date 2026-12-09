@@ -899,3 +899,65 @@ This release resolves View-Once media stripping caused by web-class companion fa
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v2.0.0 ✧
+› 24/7 Session Stability Architecture, Zero-SQLite LRU RAM Caches, Dual-Path `SMB_ANDROID` Hook (`Node.js >= 20.6`), `!spamedit` Stress-Test Plugin & Repository-Wide Codebase Comment Standardization
+
+This major release hardens Marimo for uninterrupted 24/7 server deployments by introducing an Anti-False-Logout `401` verification gate, a `60s` Zombie/Half-Open WebSocket watchdog, bounded LRU RAM fast-path caches across `groupMetadata` and `messages`, hourly SQLite WAL passive checkpoints + `crmdb` retention pruning, a dual-path `SMB_ANDROID` ESM hook supporting both modern and legacy `elaina-baileys` layouts across `Node.js >= 20.6`, the owner `!spamedit` session edit benchmark plugin, and uniform JSDoc + why-only comment standardization across every JavaScript module.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Dual-Path `SMB_ANDROID` ESM Hook & `Node.js >= 20.6` Compatibility (`utils/companionPlatform.js`, `index.js`)
+    › Dual-Path Validate-Connection Patching:
+      - Upgraded `isValidateConnectionUrl()` and `patchValidateConnectionSource()` in `utils/companionPlatform.js` to match both modern `elaina-baileys` (`src/protocol/validate-connection.js` + `isAndroidBrowser(config.browser)`) and legacy (`src/Utils/validate-connection.js` + `config.browser[1]`) module layouts.
+      - Enforced strict companion isolation so standard `android` profiles never emit `webInfo`, while ONLY `smb_android` injects `UserAgent.Platform.SMB_ANDROID` + `webInfo`.
+    › Broad Node.js ESM Loader Support (`>= 20.6`):
+      - Added a `module.register('data:text/javascript,...')` ESM loader fallback for `Node.js 20.6–22.14` alongside native `module.registerHooks` (`Node.js >= 22.15`), exported `isSmbAndroidHookSupported()`, and updated the startup warning threshold in `index.js` to `Node.js >= 20.6`.
+
+[+] 2. Zero-SQLite LRU RAM Fast-Path Caches & 24/7 Storage Maintenance (`utils/store.js`, `utils/crmstore.js`, `handler.js`, `index.js`)
+    › Bounded LRU RAM Caches (`utils/store.js`):
+      - Added bounded LRU RAM caches (`groupMetaRamCache` max `300` / `5m` TTL; `messageRamCache` & `messageByIdRamCache` max `2000` / `30m` TTL) so hot Baileys `cachedGroupMetadata` and `getMessage` callbacks hit RAM without repeated SQLite reads or `JSON.parse` overhead.
+      - Synchronized RAM caches automatically on `groups.upsert`, `groups.update`, and `saveGroupMetadata()`, invalidated immediately on `group-participants.update`, and exported `invalidateGroupMetadata()`, `pruneRamCaches()`, and `checkpointWal()` (`PRAGMA wal_checkpoint(PASSIVE)`).
+      - Excluded `status@broadcast` writes from `store.bind` and `crmstore.saveMessagesBatchTx` batches.
+    › Bounded Handler Cache & Scheduled Pruning (`handler.js`, `utils/crmstore.js`, `index.js`):
+      - Capped `handler.js` `groupCache` at `MAX_GROUP_CACHE = 300` entries and exported `invalidateGroupCache()` triggered on real-time `groups.update` and `group-participants.update` socket events.
+      - Exported `crmstore.pruneOldRecords(maxAgeDays = 7)` and scheduled `store.pruneRamCaches()` (`15m`), `store.checkpointWal()` (`1h`), and `crmstore.pruneOldRecords(7)` (`1h`) in `index.js`.
+
+[+] 3. 24/7 Session Stability, Anti-False-Logout Gate & Socket Watchdog (`index.js`)
+    › Reconnect & Auth Resilience:
+      - Set `fireInitQueries: false` on `makeWASocket` to eliminate heavy initial IQ bursts on reconnect.
+      - Added an Anti-False-Logout `401` Verification Gate (`consecutive401`, `hasEverOpened`, `hardLogoutDetail` regex `device_removed|logged_out|deleted`) that performs one clean `5s` verification reconnect on transient `401` disconnects before purging SQLite credentials.
+      - Added a `15s` + jitter backoff cooldown on `DisconnectReason.connectionReplaced` (`440`) and a `30s` `stabilityTimer` gate after `connection === 'open'` before resetting `reconnectAttempt` and `consecutive401`.
+    › Zombie WebSocket Watchdog & Networking Guards:
+      - Added a `60s` socket frame watchdog (`lastFrameAt` updated on `ws` `frame` events) that probes idle `> 5m` sockets via `sendPresenceUpdate('available')` with a `10s` timeout and cleanly reconnects silently dropped or half-open WebSockets.
+      - Added an explicit `rate-overlimit` shutdown guard in `triggerPairingCodeRequest()` and `AbortSignal.timeout(10000)` on BMKG weather fetches.
+
+[+] 4. Session Edit Stress-Test Plugin & Repository-Wide Comment Standardization (`plugins/owner/spamedit.js`, `all .js modules`, `README.md`, `CHANGELOG.md`)
+    › Owner Session Edit Stress-Test Plugin (`plugins/owner/spamedit.js`):
+      - Added `!spamedit` / `!testedit` (`<jumlah> [jeda_ms]`, `status`, `stop`) for measuring sequential `MESSAGE_EDIT` stability and O(1) min/avg/max edit latency directly against an active socket session without arbitrary upper limits.
+    › Codebase-Wide JSDoc & Why-Only Comment Standardization (`40 .js` modules):
+      - Cleaned legacy, duplicate, and decorative comments across `index.js`, `handler.js`, `utils/*.js`, and `plugins/**/*.js`, standardizing every `.js` file with a `@file` header, concise JSDoc blocks on exported functions, uniform 4-phase markers (`Guard` / `Validate` / `Work` / `Deliver`) inside plugins, and why-only inline notes.
+
+✧ File Modification Matrix (v1.9.0 vs v2.0.0) ✧
+
+› package.json & config.json        ➔ Bumped release version from `1.9.0` to `2.0.0`.
+› index.js                          ➔ Added `fireInitQueries: false`, Anti-False-Logout `401` gate, `440` cooldown, `30s` stability reset timer, `60s` Zombie WebSocket watchdog, `rate-overlimit` pairing stop-guard, real-time group cache invalidation, `AbortSignal.timeout(10000)`, scheduled WAL/CRM maintenance, and standardized comments.
+› handler.js                        ➔ Capped `groupCache` to `300` entries, exported `invalidateGroupCache()`, and standardized `@file` / JSDoc comments.
+› ./utils/companionPlatform.js      ➔ Upgraded dual-path `SMB_ANDROID` hook (`src/protocol` + `src/Utils`), added Node `20.6+` `module.register` fallback, exported `isSmbAndroidHookSupported()`, and standardized comments.
+› ./utils/store.js                  ➔ Added bounded LRU RAM caches (`groupMetaRamCache` 300, `messageRamCache` / `messageByIdRamCache` 2000), `status@broadcast` skip, `invalidateGroupMetadata()`, `pruneRamCaches()`, `checkpointWal()`, and standardized comments.
+› ./utils/crmstore.js               ➔ Excluded `status@broadcast` in `saveMessagesBatchTx`, added 7-day `pruneOldRecords()`, and standardized JSDoc comments.
+› ./plugins/owner/spamedit.js       ➔ NEW: Owner session edit stress-test command (`!spamedit` / `!testedit`) with `status`/`stop` and latency stats.
+› ./utils/*.js & ./plugins/**/*.js  ➔ Standardized `@file` headers, JSDoc contracts, plugin 4-phase markers, and why-only inline comments across all 40 JS files (updated `getAppVersion()` fallback to `2.0.0` in `utils/logger.js`).
+› README.md & CHANGELOG.md          ➔ Bumped version to `2.0.0`, updated `Node.js >= 20.6`, documented 24/7 hardening, LRU caches, and `!spamedit`, and appended v2.0.0 release notes.
+
+✧ Metadata ✧
+
+› Version : 2.0.0
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

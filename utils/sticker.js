@@ -1,3 +1,8 @@
+/**
+ * @file utils/sticker.js
+ * Adaptive complexity-probed WebP sticker encoder and EXIF metadata injector.
+ */
+
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -12,14 +17,13 @@ import { getConfig } from './myfunction.js'
 const execFileAsync = promisify(execFile)
 const FFMPEG_BIN = process.env.FFMPEG_PATH || ffmpegPath || 'ffmpeg'
 
-// Empirically verified WhatsApp Mobile animated sticker ceilings (zero-freeze on Android & iOS):
-// Every working animated/audio sticker observed on WhatsApp Mobile stays strictly <= ~855-868 KB and <= 292 frames.
+// Empirical WhatsApp Mobile limits (~855 KB / 292 frames) keep animated stickers from freezing on frame 1.
 const SAFE_ANIMATED_MAX_BYTES = 840 * 1024
 const SAFE_ANIMATED_MAX_FRAMES = 260
 const EXIF_OVERHEAD_RESERVE = 1536
 
 /**
- * Converts static images to sharp HD 512x512 WebP via Sharp (strictly under WhatsApp's 500 KB static limit).
+ * Converts a static image buffer into a 512x512 WebP under WhatsApp's 500 KB static cap.
  */
 export async function imageToWebp(mediaBuffer) {
   const pipeline = () =>
@@ -36,7 +40,7 @@ export async function imageToWebp(mediaBuffer) {
 }
 
 /**
- * Probes exact video duration and dimensions via a single FFmpeg metadata pass.
+ * Probes video duration and dimensions from FFmpeg stderr metadata.
  */
 async function probeVideoInfo(filePath) {
   try {
@@ -69,7 +73,7 @@ async function probeVideoInfo(filePath) {
 }
 
 /**
- * Reads actual canvas width and height from a WebP container (VP8X, VP8, or VP8L).
+ * Reads canvas dimensions from VP8X, VP8, or VP8L WebP container headers.
  */
 export function getWebPDimensions(webpBuffer) {
   if (
@@ -103,7 +107,7 @@ export function getWebPDimensions(webpBuffer) {
 }
 
 /**
- * Counts animated ANMF frames inside a WebP buffer in O(chunks).
+ * Counts animated ANMF chunks inside a WebP buffer in O(chunks).
  */
 function countWebpFrames(webpBuffer) {
   if (!Buffer.isBuffer(webpBuffer) || webpBuffer.length < 16) return 1
@@ -121,10 +125,7 @@ function countWebpFrames(webpBuffer) {
 }
 
 /**
- * Builds the FFmpeg video filter chain for a given pass.
- * - Clean videos use pure anti-aliased area downscaling (zero Lanczos ringing, zero blur).
- * - High-entropy / CRT-scanline / VHS-noise videos (auto-detected by complexity probe) apply
- *   light pre-scale scanline/grain cleanup so resolution stays crisp (320-352px) instead of collapsing to 192px.
+ * Builds an FFmpeg video filter chain with optional pre-scale denoise for high-entropy video.
  */
 function buildFilterGraph({ size, fps, isSquare, srcWidth, srcHeight, denoiseMode = 'none' }) {
   const maxSrcDim = Math.max(srcWidth || 0, srcHeight || 0)
@@ -147,7 +148,7 @@ function buildFilterGraph({ size, fps, isSquare, srcWidth, srcHeight, denoiseMod
 }
 
 /**
- * Empirically calibrated WebP byte-scaling curve relative to reference (320px, q=50, cl=3).
+ * Estimates WebP output size relative to the 320px reference probe.
  */
 function estimatePassBytes(pass, effectiveDurationSec, refBytesPerFrame) {
   const clipDur = pass.seconds ? Math.min(pass.seconds, effectiveDurationSec) : effectiveDurationSec
@@ -162,8 +163,7 @@ function estimatePassBytes(pass, effectiveDurationSec, refBytesPerFrame) {
 }
 
 /**
- * Fast ~6-frame complexity probe (~180-500ms) at reference (320px, q=50, cl=3).
- * Directly measures per-frame WebP byte cost so the encoder hits peak sharpness in 1-2 passes.
+ * Runs a 6-frame complexity probe at reference settings to predict per-frame byte budget.
  */
 async function probeFrameBytes(tmpIn, probeOut, { durationSec, clipSeconds, isSquare, srcWidth, srcHeight, denoiseMode }) {
   const effectiveDur = clipSeconds ? Math.min(clipSeconds, durationSec || clipSeconds) : (durationSec || 8)
@@ -203,9 +203,7 @@ async function probeFrameBytes(tmpIn, probeOut, { durationSec, clipSeconds, isSq
 }
 
 /**
- * Builds a quality-first zero-freeze candidate ladder ordered from highest visual fidelity downward:
- * - Maximizes resolution (512 -> 448 -> 384 -> 352 -> 320) and sharpness inside WhatsApp Mobile's <= 840 KB cap.
- * - Guarantees total frames <= SAFE_ANIMATED_MAX_FRAMES (260) so WhatsApp Mobile never freezes on frame 1.
+ * Generates a quality-first candidate encoding ladder bounded by max bytes and frame count.
  */
 function buildQualityCandidates(durationSec, isLongDuration, baseQuality) {
   const clampFps = (targetFps, clipSeconds) => {
@@ -233,8 +231,7 @@ function buildQualityCandidates(durationSec, isLongDuration, baseQuality) {
     ]
   }
 
-  // Long-duration audio sticker mode: preserve 100% full original visual duration up to 28s
-  // while keeping peak sharpness & resolution within <= 840 KB and <= 260 frames.
+  // Long-duration audio stickers keep full visual duration up to 28s inside the 260-frame limit.
   if (durationSec > 0 && durationSec <= 6.5) {
     return [
       { size: 512, fps: clampFps(24), quality: 82, seconds: null, cl: 4 },
@@ -289,7 +286,7 @@ function buildQualityCandidates(durationSec, isLongDuration, baseQuality) {
   }
 
   if (durationSec > 16.5 && durationSec <= 28) {
-    // Full original duration (preserves all lyrics & scene transitions) clamped strictly to <= 260 frames.
+    // Clamp FPS so full 16.5s-28s visual duration stays under the 260-frame ceiling.
     const smoothFps = clampFps(14)
     const midFps = Math.max(8, Math.min(smoothFps - 1, clampFps(11)))
     const steadyFps = Math.max(7, Math.min(midFps - 1, 8))
@@ -316,7 +313,7 @@ function buildQualityCandidates(durationSec, isLongDuration, baseQuality) {
     ]
   }
 
-  // Videos > 28s: crisp 14-second smooth visual loop (<= 224 frames) while 100% of full audio stays intact.
+  // Cap visual loop to 14s on videos longer than 28s while keeping full audio intact.
   return [
     { size: 384, fps: 16, quality: 66, seconds: 14, cl: 4 },
     { size: 384, fps: 14, quality: 56, seconds: 14, cl: 5 },
@@ -332,12 +329,7 @@ function buildQualityCandidates(durationSec, isLongDuration, baseQuality) {
 }
 
 /**
- * Encodes a WhatsApp Mobile zero-freeze animated WebP using adaptive quality-first libwebp encoding.
- * - Full-canvas ANMF frames eliminate libwebp_anim sub-rectangle seam artifacts.
- * - Fast 6-frame complexity probe predicts exact byte budget & detects CRT scanline/VHS noise automatically:
- *   - Clean videos get ZERO blur and peak 352-512px sharpness in 1-2 passes.
- *   - Heavy-noise/scanline videos strip invisible noise before scaling to keep crisp 320-352px instead of blurry 192px.
- * - Strictly enforces <= 840 KB (including EXIF) and <= 260 frames so WhatsApp Mobile never freezes.
+ * Encodes an animated WebP sticker within WhatsApp Mobile size and frame limits.
  */
 export async function videoToWebp(mediaBuffer, options = {}) {
   const uniqueId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
@@ -389,7 +381,6 @@ export async function videoToWebp(mediaBuffer, options = {}) {
       return fs.readFileSync(tmpOut)
     }
 
-    // 1. Fast 6-frame complexity probe to pick the exact peak-sharpness pass on Attempt 1.
     let denoiseMode = 'none'
     let refBytesPerFrame = 0
     try {
@@ -403,7 +394,6 @@ export async function videoToWebp(mediaBuffer, options = {}) {
       })
       refBytesPerFrame = cleanBytesPerFrame
 
-      // Check whether clean encoding can still achieve crisp >= 320px inside budget.
       const crispFloorIdx = candidates.findIndex((c) => c.size === 320 && c.quality <= 44)
       const crispFloorPass = crispFloorIdx >= 0 ? candidates[crispFloorIdx] : candidates[Math.min(candidates.length - 1, 6)]
       const estCrispClean = estimatePassBytes(crispFloorPass, effectiveDur, cleanBytesPerFrame)
@@ -426,7 +416,6 @@ export async function videoToWebp(mediaBuffer, options = {}) {
       refBytesPerFrame = 0
     }
 
-    // 2. Select starting candidate via calibrated byte-budget prediction (avoids 5-6 blind passes).
     let startIdx = 0
     if (refBytesPerFrame > 0) {
       const predictedIdx = candidates.findIndex(
@@ -450,11 +439,10 @@ export async function videoToWebp(mediaBuffer, options = {}) {
       return buf
     }
 
-    // Attempt 1: predicted peak-quality pass.
     const firstBuf = await tryIndex(startIdx)
 
     if (firstBuf.length <= rawBudget) {
-      // Opportunistic 1-shot upgrade if Attempt 1 left meaningful headroom (>12%) and a higher tier exists.
+      // Attempt a one-shot quality upgrade when headroom exceeds 12%.
       if (startIdx > 0 && firstBuf.length < rawBudget * 0.88 && refBytesPerFrame > 0) {
         const actualCorrection =
           firstBuf.length / Math.max(estimatePassBytes(candidates[startIdx], effectiveDur, refBytesPerFrame), 1)
@@ -469,7 +457,7 @@ export async function videoToWebp(mediaBuffer, options = {}) {
         }
       }
     } else {
-      // Calibrate exact scaling ratio from Attempt 1 and jump directly to the tightest fitting candidate.
+      // Scale remaining byte budget estimate from actual Attempt 1 output before jumping tiers.
       let calibratedRef = refBytesPerFrame
       if (calibratedRef > 0) {
         const estFirst = estimatePassBytes(candidates[startIdx], effectiveDur, calibratedRef)
@@ -504,8 +492,7 @@ export async function videoToWebp(mediaBuffer, options = {}) {
       return bestValidBuf
     }
 
-    // 3. Quality-preserving visual loop fallback for extreme synthetic static/noise videos:
-    // keeps crisp 256-320px resolution by shortening only the visual loop while 100% of audio remains intact.
+    // Shorten visual loop for heavy noise footage while keeping audio duration untouched.
     const loopFallbackPasses = [
       { size: 320, fps: 10, quality: 38, seconds: 10, cl: 5, mode: 'heavy' },
       { size: 288, fps: 10, quality: 36, seconds: 8, cl: 5, mode: 'heavy' },
@@ -553,8 +540,7 @@ function buildExifPayload(packname, author, emojis = ['✨']) {
 }
 
 /**
- * Injects a WhatsApp EXIF chunk directly into a VP8X WebP buffer without touching
- * VP8X alpha/animation flags or ANMF frame chunks (avoids node-webpmux stripping VP8X 0x10 alpha bit).
+ * Injects WhatsApp EXIF metadata directly into a VP8X WebP buffer without altering alpha/animation flags.
  */
 function injectExifIntoVp8x(webpBuffer, exifPayload) {
   if (
@@ -580,7 +566,8 @@ function injectExifIntoVp8x(webpBuffer, exifPayload) {
     if (fourCC !== 'EXIF') {
       const chunkSlice = Buffer.from(webpBuffer.subarray(offset, offset + paddedSize))
       if (fourCC === 'VP8X') {
-        chunkSlice[8] |= 0x08 // Set EXIF flag while preserving existing Alpha & Animation bits
+        // Set EXIF bit (0x08) while preserving existing alpha and animation flags.
+        chunkSlice[8] |= 0x08
       }
       parts.push(chunkSlice)
     }
@@ -601,22 +588,27 @@ function injectExifIntoVp8x(webpBuffer, exifPayload) {
   return result
 }
 
+/**
+ * Attaches WhatsApp sticker pack EXIF metadata to a static or animated WebP buffer.
+ */
 export async function addExif(webpBuffer, packname, author, emojis = ['✨']) {
   const exif = buildExifPayload(packname, author, emojis)
 
-  // Fast, lossless path for VP8X WebP (all animated WebPs and extended static WebPs)
+  // Preserve VP8X flags and animated chunks directly before falling back to node-webpmux.
   const vp8xInjected = injectExifIntoVp8x(webpBuffer, exif)
   if (vp8xInjected) {
     return vp8xInjected
   }
 
-  // Fallback to node-webpmux for simple VP8/VP8L static WebPs
   const img = new webp.Image()
   await img.load(webpBuffer)
   img.exif = exif
   return await img.save(null)
 }
 
+/**
+ * Converts an image or video buffer into a metadata-tagged WhatsApp WebP sticker.
+ */
 export async function createSticker(mediaBuffer, customOptions = {}) {
   const config = getConfig()
   const packname = customOptions.pack || config.stickerData?.packname || 'Marimo'

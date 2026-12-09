@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/calldebug.js
+ * Owner command to control Call Debug mode and inspect recorded CB:call forensic logs.
+ */
+
 import store from '../../utils/store.js'
 import {
   isCallDebugEnabled,
@@ -48,7 +53,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const active = isCallDebugEnabled()
   const selfJid = resolveSelfChatJid(conn) || conn.user?.id || '-'
 
-  // 1. GUARD — tampilkan panduan lengkap + status saat ini bila tanpa subperintah.
+  // 1. Guard: show usage overview and active Call Debug status on empty input.
   if (!subCmd) {
     return await m.reply(
       `*Call Debug*\n\n` +
@@ -67,7 +72,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — tolak subperintah yang tidak dikenali.
+  // 2. Validate: reject unrecognized subcommands.
   if (!VALID_SUBCMDS.includes(subCmd)) {
     return await m.reply(
       `*Subperintah Tidak Valid*\n\n` +
@@ -82,7 +87,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // Aktifkan Call Debug (simpan permanen ke config.json).
+  // Subcommand: enable Call Debug permanently in config.json.
   if (ON_ARGS.includes(subCmd)) {
     setCallDebugEnabled(true)
     return await m.reply(
@@ -95,7 +100,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // Nonaktifkan Call Debug (simpan permanen ke config.json).
+  // Subcommand: disable Call Debug permanently in config.json.
   if (OFF_ARGS.includes(subCmd)) {
     setCallDebugEnabled(false)
     return await m.reply(
@@ -107,7 +112,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // Status Call Debug.
+  // Subcommand: report Call Debug status and latest call record.
   if (subCmd === 'status') {
     const latest = store.getLatestCallLog()
     const latestLine = latest
@@ -126,7 +131,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // Daftar riwayat panggilan terakhir.
+  // Subcommand: list recent recorded call logs.
   if (subCmd === 'last') {
     const limitRaw = subArgs[0]
     if (limitRaw && !/^\d+$/.test(limitRaw)) {
@@ -165,7 +170,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n').trim())
   }
 
-  // Detail atau Raw XML stanza panggilan tertentu (atau terbaru bila tanpa #id).
+  // 3. Work & 4. Deliver: render call summary or raw XML stanza JSON for detail/raw subcommands.
   const nonFlagArgs = subArgs.filter((tok) => !tok.startsWith('-'))
   const flags = subArgs.filter((tok) => tok.startsWith('-')).map((f) => f.toLowerCase())
 
@@ -205,7 +210,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // subCmd === 'raw': tampilkan JSON lengkap seluruh stanza XML <call>.
+  // Dispatch full raw XML stanza dump as file attachment or formatted code block.
   const parsedRaw = JSON.parse(row.rawJson || '{}')
   const prettyJson = JSON.stringify(parsedRaw, null, 2)
   const wantFile = flags.includes('-file') || prettyJson.length > 3400

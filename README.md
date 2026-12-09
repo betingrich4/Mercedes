@@ -2,7 +2,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v1.9.0                                           │
+│  Marimo ── v2.0.0                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
 │  Built on Elaina-Baileys Modernized Socket Architecture     │
 └─────────────────────────────────────────────────────────────┘
@@ -26,11 +26,11 @@ Marimo is a lightweight, high-performance WhatsApp Multi-Device bot built on top
 
 | Feature | Technical Description |
 |---|---|
-| Dual Connection Gateway | Supports 8-character pairing codes (auto-detecting WhatsApp Regular `android` vs Business `smb_android` companion profiles, hardened with handshake-ready triggering, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and direct Web Browser (`Chrome Desktop`) terminal QR codes. |
+| Dual Connection Gateway | Supports 8-character pairing codes (auto-detecting WhatsApp Regular `android` vs Business `smb_android` companion profiles via dual-path `Node.js >= 20.6` `SMB_ANDROID` hook compatible with both modern `src/protocol/validate-connection.js` and legacy `src/Utils/validate-connection.js`, strict profile isolation keeping `webInfo` off `android`, `utils/pairingGuard.js` stanza guard, and incomplete-pairing SQLite rollback) and direct Web Browser (`Chrome Desktop`) terminal QR codes. |
 | Recode-Safe Version Checker & Auto-Updater (`!update`) | Checks GitHub releases on startup and periodically, detects locally recoded files via Git blob SHA-1 (Git & non-Git ZIP installs), supports `safe`, `merge` (3-way), and `core` strategies, smart-merges `config.json` & `package.json`, locks custom paths via `ignoreFiles`/`.updateignore`, validates syntax with `node --check`, and creates automatic rollback snapshots (`.marimo-backups/`). |
 | Automatic Hot Reload | Built-in foreground supervisor + recursive watcher (`utils/hotreload.js`) reloads `plugins/**`, `handler.js`, and `config.json` live with zero disconnect, and gracefully restarts on core `index.js` / `utils/**` edits after `node --check`. |
-| Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), and in-flight deduplicated group metadata caching. |
-| Anti-500 & Offline-Sync Hardened SQLite WAL Store | Persists session keys (without pruning live pre-keys), contacts, LID mappings, groups, users, view-once snapshots, call logs, and blacklists via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, multi-batch `offline_batch` catch-up draining (`utils/offlineSync.js`), top-level `<status>` stanza ACKing, and single-socket exponential backoff reconnect. |
+| Zero-Queue Parallel Engine | Non-blocking concurrent `messages.upsert` dispatch, O(1) command index, RAM-cached config, non-blocking chained reactions (`⌛ → ✔️ / ✖️`), `fireInitQueries: false` reconnect burst elimination, and bounded LRU RAM fast-path caches (`groupMetadata` 300 / `messages` 2000) with real-time `groups.update` & `group-participants.update` invalidation. |
+| 24/7 Anti-Logout & Hardened SQLite WAL Store | Persists session keys without pruning live pre-keys via tuned `better-sqlite3` WAL mode, serialized `creds.update` writes, Anti-False-Logout transient `401` verification gate, `440` replacement cooldown, `30s` stability backoff reset, 60s Zombie/Half-Open WebSocket frame watchdog, `rate-overlimit` pairing stop-guard, hourly passive WAL checkpoints + 7-day CRM pruning, multi-batch `offline_batch` draining (`utils/offlineSync.js`), and top-level `<status>` ACKing. |
 | Integrated User, Chat & Blacklist Management | Unified PN↔LID identity engine (`utils/accessManager.js`) powering `!user`/`!listuser`/`!unreg`, `!chat`/`!listchat`, and upgraded `!blacklist`/`!unblacklist`/`!listblacklist` with `defaultGroupBlacklist: true` (groups blocked by default until whitelisted via `!unblacklist` or `!chat allow`), chat mute, per-chat registration bypass, WhatsApp `@username` tracking, `#index` targeting, and compound durations (`1d12h`, `2w`). |
 | Forensic Call Debugger (`!calldebug`) | Non-root Linked Device `CB:call` interceptor (`utils/calldebug.js`) that captures call signaling, decodes binary `<te>`/`<te2>` IPv4/IPv6 endpoints, classifies Meta/TURN relays vs peer IPs with geolocation, persists history in SQLite, and dispatches a single consolidated post-call report to self-chat (default `off`, toggle via `!calldebug on/off`). |
 | Native HD Media & Auto-MP3 Downloaders | TikTok (`!tt`) and zero-CAPTCHA Instagram (`!ig`) downloaders automatically deliver HD videos/photos (`{ hd: true }`) along with `MP3` audio (when available), plus optional `mp3`/`mp4` modes. |
@@ -79,7 +79,7 @@ marimo/
     ├── downloader/            # TikTok (!tt) & Instagram (!ig) HD + MP3 downloaders
     ├── fun/                   # Brat, Brat2 (animated), BratG, FakeXNXX
     ├── general/               # Menu & System Stats / Ping
-    ├── owner/                 # Base Updater (!update), User & Chat Management (!user, !chat), Blacklist suite, Call Debug, Push Channel, CRM Suite
+    ├── owner/                 # Base Updater (!update), User & Chat Management (!user, !chat), Blacklist suite, Call Debug, Push Channel, Session Edit Stress-Test (!spamedit), CRM Suite
     ├── tools/                 # Gempa (BMKG), LivePhoto, RVO, Sticker, Sticker Audio, CRM Relay
     └── user/                  # Private-chat Member Registration (!register)
 ```
@@ -88,7 +88,7 @@ marimo/
 
 ## Prerequisites
 
-- **Node.js**: v20.0.0 or newer (Node.js 22–24 recommended)
+- **Node.js**: v20.6.0 or newer (Node.js 22–24 recommended)
 - **FFmpeg**: bundled automatically via `ffmpeg-static` and registered into `PATH` at startup
 - **Git**
 
@@ -130,7 +130,7 @@ Edit `config.json` to match your setup:
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "1.9.0",
+  "botVersion": "2.0.0",
   "deviceProfile": "auto",
   "ownerNumbers": [
     "628138174768"
@@ -232,6 +232,7 @@ While running, saving any file under `plugins/`, `handler.js`, `config.json`, `u
 | `user` / `usermanage` / `listuser` / `unreg` | owner | Manajemen pengguna terpadu (`list`, `cari`, `info`, `add`/`edit`, `unreg`, `resetwarn`, `blacklist`/`unblacklist`) | Owner Only |
 | `chat` / `chatmanage` / `listchat` | owner | Manajemen chat & grup terpadu (`list`, `cari`, `info`, `allow`, `defaultbl`, `mute`/`unmute`, `bypass`, `blacklist`, `sync`) | Owner Only |
 | `calldebug` / `cdebug` / `callinfo` / `lastcall` | owner | Kontrol Call Debug (`on`/`off`/`status`), riwayat panggilan (`last`), detail, dan stanza XML mentah (`raw`) | Owner Only |
+| `spamedit` / `testedit` | owner | Uji kestabilan sesi melalui rangkaian edit pesan target bertahap (`<jumlah> [jeda_ms]`, `status`, `stop`) | Owner Only |
 | `update` / `cekversi` / `version` / `autoupdate` | owner | Cek versi base, terapkan pembaruan aman anti-timpa recode (`safe`/`merge`/`core`), kelola `ignoreFiles`, backup & `rollback` | Owner Only |
 | `crm` / `crm2` / `insp` / `adn` / `relay` / `lastchat` / `fn` / `proto` | owner | CRM Debug Suite untuk inspeksi Protobuf, stanza XML, dan riwayat SQLite | Owner Only |
 
@@ -240,10 +241,15 @@ While running, saving any file under `plugins/`, `handler.js`, `config.json`, `u
 Plugins are ES modules placed inside `./plugins/<category>/<filename>.js` following the 4-phase contract (**Guard → Validate → Work → Deliver**) — no local `try/catch`, no waiting text messages, and consistent Indonesian `*Bold*` + `` `backtick` `` formatting:
 
 ```javascript
+/**
+ * @file plugins/general/contoh.js
+ * Brief technical description of the plugin functionality.
+ */
+
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan bila input kosong.
+  // 1. Guard: display usage guide when input is empty.
   if (!cleanText) {
     return await m.reply(
       `*Contoh Fitur*\n\n` +
@@ -255,7 +261,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — validasi spesifik tanpa pesan generik.
+  // 2. Validate: enforce specific bounds without generic errors.
   if (cleanText.length > 100) {
     return await m.reply(
       `*Teks Terlalu Panjang*\n\n` +
@@ -264,7 +270,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK & 4. DELIVER — biarkan error naik ke utils/errorHandler.js.
+  // 3. Work & 4. Deliver: let unexpected errors propagate to utils/errorHandler.js.
   return await m.reply(`*Hasil*\n\n- Input : \`${cleanText}\``)
 }
 

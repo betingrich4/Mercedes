@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/blacklist.js
+ * Owner command to blacklist users (PN/LID) or chats temporarily or permanently.
+ */
+
 import {
   blacklistTarget,
   parseDuration,
@@ -13,7 +18,7 @@ const MAX_REASON_LENGTH = 200
 const DURATION_ATTEMPT_RE = /^[+-]?\d/
 
 const handler = async (m, { conn, args, usedPrefix, command }) => {
-  // 1. GUARD — resolve target secara terintegrasi (scope opsional, reply, mention, nomor, JID, grup saat ini).
+  // 1. Guard: resolve target across scope prefix, reply, mention, number, JID, or current group.
   const resolved = resolveCommandTarget(m, args, {
     allowCurrentGroupFallback: true,
     allowDurationAsFirstArg: true,
@@ -64,7 +69,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — hidrasi identitas PN/LID, proteksi owner/bot, validasi durasi & alasan.
+  // 2. Validate: hydrate PN/LID identity, protect owner/bot, and validate duration and reason.
   const identity = await resolveIdentity(conn, resolved.targetJid, resolved.altJid)
   const effectiveType = identity.isGroup ? 'chat' : resolved.type
 
@@ -112,7 +117,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — simpan atau perbarui entri blacklist (sekaligus cabut whitelist bila permanen pada grup).
+  // 3. Work: store blacklist entry and revoke group whitelist when permanent.
   const result = blacklistTarget(identity, effectiveType, reason, durationMs, m.sender)
 
   const entry = result.entry
@@ -145,7 +150,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
     lines.push(`- Alasan : ${result.previous.reason}`)
   }
 
-  // 4. DELIVER — kirim konfirmasi lengkap.
+  // 4. Deliver: send updated blacklist confirmation summary.
   return await m.reply(lines.join('\n'))
 }
 

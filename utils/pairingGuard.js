@@ -1,3 +1,8 @@
+/**
+ * @file utils/pairingGuard.js
+ * Pairing stanza normalizer and auth credential completeness guards for Android linking.
+ */
+
 import { randomBytes } from 'node:crypto'
 import {
   aesEncryptCTR,
@@ -23,30 +28,28 @@ function createStatusError(message, statusCode = 500, data = undefined) {
 }
 
 /**
- * True when credentials contain a temporary `me.id` written mid-pairing
- * (`registered: false`, no `account`) — must never be persisted or treated as logged in.
+ * Returns true if credentials hold temporary mid-pairing fields that must not be persisted.
  */
 export function isIncompletePairingCreds(creds) {
   return Boolean(creds?.me?.id && creds.registered === false && !creds.account)
 }
 
 /**
- * Guard matching upstream elaina-baileys `canPersistCreds` for SQLite auth stores.
+ * Returns true when auth credentials are safe to flush to SQLite storage.
  */
 export function canPersistAuthCreds(creds) {
   return !isIncompletePairingCreds(creds)
 }
 
 /**
- * True when credentials represent a completed, usable WhatsApp session.
+ * Returns true when credentials represent a completed WhatsApp session.
  */
 export function isAuthCredsComplete(creds) {
   return Boolean(creds?.registered === true || (creds?.me?.id && creds?.account))
 }
 
 /**
- * Auto-migrates older QR sessions that already possess `account` + `me.id`
- * but still carry `registered: false`.
+ * Promotes legacy QR credentials that have account and me.id fields to registered status.
  */
 export function migrateLegacyAuthCreds(creds) {
   if (creds?.me?.id && creds?.account && creds.registered === false) {
@@ -57,12 +60,7 @@ export function migrateLegacyAuthCreds(creds) {
 }
 
 /**
- * Workaround guard for elaina-baileys commit 9f318cd, which moved `jid` off
- * `<link_code_companion_reg>` attrs into a bogus nested
- * `<link_code_primary_by_phone_deprecated><link_code_companion_reg jid="..."/></link_code_primary_by_phone_deprecated>`
- * child, causing WhatsApp's server to silently drop `companion_hello` IQs until timeout (408).
- *
- * Automatically becomes a no-op once upstream elaina-baileys removes the broken wrapper.
+ * Wraps pairing requests to normalize Android platform IDs and unwrap deprecated stanza nesting.
  */
 export function bindPairingCodeGuard(sock, options = {}) {
   if (!sock || typeof sock.requestPairingCode !== 'function') {
@@ -180,7 +178,7 @@ export function bindPairingCodeGuard(sock, options = {}) {
       }
     }
 
-    // Keep temporary pairing identity in memory for `companion_finish` without persisting incomplete creds to SQLite.
+    // Keep temporary identity only in memory for companion_finish without writing incomplete creds to disk.
     creds.pairingCode = pairingCode
     creds.me = {
       id: jidEncode(normalizedNumber, 's.whatsapp.net'),

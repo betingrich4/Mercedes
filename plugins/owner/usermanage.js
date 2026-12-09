@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/usermanage.js
+ * Owner command to list, search, inspect, register, unreg, reset warnings, and ban users.
+ */
+
 import store from '../../utils/store.js'
 import {
   parseDuration,
@@ -92,7 +97,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
       : String(args[0] || '').trim().toLowerCase()
   const subArgs = (isListAlias || isUnregAlias) ? args : args.slice(1)
 
-  // 1. GUARD — tampilkan ringkasan & panduan lengkap bila tanpa subperintah.
+  // 1. Guard: display user statistics and subcommand guide when invoked without arguments.
   if (!subCmd) {
     const allUsers = store.listUsers({ filter: 'all' })
     const regCount = allUsers.filter((u) => u.registered).length
@@ -119,7 +124,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — tolak subperintah yang tidak dikenali.
+  // 2. Validate: reject unrecognized subcommands.
   if (!VALID_SUBCMDS.includes(subCmd)) {
     return await m.reply(
       `*Subperintah Tidak Valid*\n\n` +
@@ -135,7 +140,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const globalIndexMap = new Map()
   allUsers.forEach((u, idx) => globalIndexMap.set(u.jid, idx + 1))
 
-  // ── SUBPERINTAH: LIST & CARI ────────────────────────────────────────────────
+  // Subcommand: list or search tracked users with status filters.
   if (subCmd === 'list' || subCmd === 'cari' || subCmd === 'search') {
     let filterSpec = LIST_FILTERS.all
     let searchQuery = ''
@@ -234,7 +239,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n').trim())
   }
 
-  // ── RESOLVE TARGET PENGGUNA UNTUK SUBPERINTAH BERBASIS TARGET ───────────────
+  // 3. Work & 4. Deliver: resolve target user across PN/LID aliases and run selected action.
   const resolved = resolveCommandTarget(m, subArgs, {
     indexList: allUsers,
     indexToTarget: (u) => ({
@@ -254,7 +259,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const identity = await resolveIdentity(conn, resolved.targetJid, resolved.altJid)
   const isProtected = isProtectedTarget(conn, identity)
 
-  // ── SUBPERINTAH: INFO ───────────────────────────────────────────────────────
+  // Subcommand: show full identity, registration, and blacklist status.
   if (subCmd === 'info') {
     const userRow = store.getUser(identity.primaryJid, identity.altJid)
     const banRow = store.getBlacklist(identity.primaryJid, identity.altJid)
@@ -301,7 +306,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n'))
   }
 
-  // ── SUBPERINTAH: ADD / EDIT REGISTRASI MANUAL ───────────────────────────────
+  // Subcommand: manually add or update user registration profile.
   if (subCmd === 'add' || subCmd === 'edit') {
     const profileRaw = resolved.restArgs.join(' ').trim()
     if (!profileRaw) {
@@ -364,7 +369,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: UNREG ──────────────────────────────────────────────────────
+  // Subcommand: clear registration profile for a non-protected user.
   if (subCmd === 'unreg') {
     if (isProtected) {
       return await m.reply(
@@ -389,7 +394,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: RESETWARN ──────────────────────────────────────────────────
+  // Subcommand: reset 24-hour registration warning cooldown.
   if (subCmd === 'resetwarn') {
     const reset = store.resetUserWarning(identity.primaryJid, identity.altJid)
     if (!reset) {
@@ -406,7 +411,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: BLACKLIST TERINTEGRASI ─────────────────────────────────────
+  // Subcommand: blacklist a user across PN and LID aliases.
   if (subCmd === 'blacklist' || subCmd === 'ban') {
     if (isProtected) {
       return await m.reply(
@@ -466,7 +471,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // ── SUBPERINTAH: UNBLACKLIST TERINTEGRASI ───────────────────────────────────
+  // Subcommand: remove active blacklist across user PN and LID aliases.
   const removal = store.removeBlacklistEntry(identity.primaryJid, identity.altJid)
   if (!removal.removed) {
     return await m.reply(

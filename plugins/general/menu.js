@@ -1,3 +1,8 @@
+/**
+ * @file plugins/general/menu.js
+ * Displays bot profile, system info, and category command menus with cached CDN media.
+ */
+
 import fs from 'node:fs'
 import path from 'node:path'
 import {
@@ -11,7 +16,7 @@ import {
   getAudioDuration
 } from '../../utils/myfunction.js'
 
-// Cache media di RAM & token CDN pre-upload agar pengiriman menu instan.
+// Cache media buffers and pre-uploaded CDN tokens in RAM for instant menu responses.
 let cachedVideoBuffer = null
 let cachedAudioBuffer = null
 let cachedAudioDuration = 0
@@ -65,7 +70,7 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
 
   const requestedCategory = (args[0] || '').trim().toLowerCase()
 
-  // 1. VALIDATE — tolak kategori menu yang tidak terdaftar secara jelas.
+  // 2. Validate: reject unregistered menu category names clearly.
   if (requestedCategory && !categoryMap.has(requestedCategory)) {
     const validList = categories.map((cat) => `- \`${cat}\``).join('\n')
     return await m.reply(
@@ -78,7 +83,7 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
     )
   }
 
-  // 2. DELIVER (Tampilan per kategori) — daftar perintah dalam kategori terpilih.
+  // 4. Deliver (category view): send command list for the requested category.
   if (requestedCategory) {
     const cmds = [...new Set(categoryMap.get(requestedCategory))].sort()
     const catTitle = requestedCategory.charAt(0).toUpperCase() + requestedCategory.slice(1)
@@ -90,7 +95,7 @@ const handler = async (m, { conn, args, command, usedPrefix, plugins }) => {
     return await m.reply(box(`Menu ${catTitle}`, rows))
   }
 
-  // 3. DELIVER (Menu utama) — profil bot, info sistem, dan daftar kategori.
+  // 4. Deliver (main view): send bot profile, system specs, and category list.
   const prefixMode = config.prefix?.multi
     ? `Multi (\`${config.prefix.list.join('`, `')}\`)`
     : `Tunggal (\`${config.prefix?.single || '!'}\`)`

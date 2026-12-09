@@ -1,3 +1,8 @@
+/**
+ * @file plugins/fun/brat2.js
+ * Generates animated Brat text stickers locally with Apple emoji sprite rendering.
+ */
+
 import { createCanvas, loadImage, GlobalFonts } from '@napi-rs/canvas'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -431,7 +436,7 @@ async function generateBratVideoBuffer({ text = '', theme = 'white', blur = 0, h
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan saat teks kosong.
+  // 1. Guard: display usage instructions on empty input.
   if (!cleanText) {
     return await m.reply(
       `*Stiker Brat Animasi*\n\n` +
@@ -445,7 +450,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak teks yang melebihi batas karakter.
+  // 2. Validate: enforce 80-character limit.
   if (cleanText.length > 80) {
     return await m.reply(
       `*Teks Terlalu Panjang*\n\n` +
@@ -455,11 +460,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — render video animasi lokal dan konversi ke stiker WebP.
+  // 3. Work: render animated video frames and encode WebP sticker.
   const videoBuffer = await generateBratVideoBuffer({ text: cleanText })
   const stickerBuffer = await createSticker(videoBuffer, { isVideo: true })
 
-  // 4. DELIVER — kirim stiker animasi.
+  // 4. Deliver: send animated sticker reply.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 

@@ -1,3 +1,8 @@
+/**
+ * @file plugins/tools/crm.js
+ * Builds and dispatches interactive WhatsApp relay messages for lists, buttons, cards, and media.
+ */
+
 import { generateWAMessageFromContent } from '@rexxhayanasi/elaina-baileys'
 import { getConfig } from '../../utils/myfunction.js'
 
@@ -6,7 +11,7 @@ const ALLOWED_TYPES = ['list', 'buttons', 'card', 'interactive', 'location', 'co
 const handler = async (m, { conn, args, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan lengkap bila argumen kosong.
+  // 1. Guard: display relay guide when arguments are missing.
   if (!cleanText || args.length === 0) {
     return await m.reply(
       `*Pembuat Pesan Relay (CRM)*\n\n` +
@@ -26,7 +31,7 @@ const handler = async (m, { conn, args, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — pastikan tipe relay yang dipilih valid.
+  // 2. Validate: verify selected relay message type.
   const type = (args[0] || '').toLowerCase()
   const payload = args.slice(1).join(' ').trim()
 
@@ -41,7 +46,7 @@ const handler = async (m, { conn, args, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — bangun struktur pesan relay sesuai tipe terpilih.
+  // 3. Work: construct relay message structure for the requested type.
   const config = getConfig()
   const botName = config.botName || 'Marimo'
   let msgContent = null
@@ -177,7 +182,7 @@ const handler = async (m, { conn, args, text, usedPrefix, command }) => {
 
   const generatedMsg = generateWAMessageFromContent(m.chat, msgContent, { quoted: m, userJid: conn.user.id })
 
-  // 4. DELIVER — kirim pesan relay ke chat.
+  // 4. Deliver: relay constructed message to the target chat.
   return await conn.relayMessage(m.chat, generatedMsg.message, { messageId: generatedMsg.key.id })
 }
 

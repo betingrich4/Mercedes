@@ -1,3 +1,8 @@
+/**
+ * @file utils/crmstore.js
+ * SQLite WAL audit store for serialized protobuf messages, XML stanzas, and secret decryption.
+ */
+
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -94,6 +99,9 @@ const getNodeByIdStmt = db.prepare(`
   SELECT data FROM nodes WHERE id = ? ORDER BY created_at DESC LIMIT 1
 `)
 
+/**
+ * Encodes and inserts a single message protobuf payload into crmdb.
+ */
 export function saveMessage(message, chat) {
   if (!message || !chat) return false
   try {
@@ -116,6 +124,9 @@ export function saveMessage(message, chat) {
   }
 }
 
+/**
+ * Loads and decodes a stored message protobuf payload by ID and optional chat JID.
+ */
 export function loadMessage(id, chat) {
   if (!id) return null
   try {
@@ -127,6 +138,9 @@ export function loadMessage(id, chat) {
   }
 }
 
+/**
+ * Loads and decodes the latest stored message matching a message ID across any chat.
+ */
 export function loadMessageById(id) {
   if (!id) return null
   try {
@@ -138,6 +152,9 @@ export function loadMessageById(id) {
   }
 }
 
+/**
+ * Persists a serialized binary stanza node into crmdb.
+ */
 export function saveNode(id, chat, node) {
   if (!id || !chat || !node) return false
   try {
@@ -148,6 +165,9 @@ export function saveNode(id, chat, node) {
   }
 }
 
+/**
+ * Retrieves and deserializes a stored stanza node by message ID and optional JID.
+ */
 export function loadNode(messageId, jid) {
   if (!messageId) return null
   try {
@@ -160,6 +180,9 @@ export function loadNode(messageId, jid) {
   }
 }
 
+/**
+ * Updates or creates an additional message node entry with custom attributes and content.
+ */
 export function saveAdditionalNode(id, chat, content, attrs = {}) {
   if (!id || !chat) return false
   try {
@@ -198,11 +221,31 @@ if (!global.__crmStoreBoundConns) {
   global.__crmStoreBoundConns = new WeakSet()
 }
 
+const deleteOldMessagesStmt = db.prepare(`DELETE FROM messages WHERE timestamp < ?`)
+const deleteOldNodesStmt = db.prepare(`DELETE FROM nodes WHERE created_at < ?`)
+
+/**
+ * Deletes stale messages and nodes older than `maxAgeDays` and checkpoints the WAL file.
+ */
+export function pruneOldRecords(maxAgeDays = 7) {
+  const cutoffSec = Math.floor(Date.now() / 1000) - Math.max(1, Number(maxAgeDays) || 7) * 86400
+  try {
+    const msgs = deleteOldMessagesStmt.run(cutoffSec).changes
+    const nodes = deleteOldNodesStmt.run(cutoffSec).changes
+    if (msgs > 0 || nodes > 0) {
+      try { db.pragma('wal_checkpoint(PASSIVE)') } catch {}
+    }
+    return { deletedMessages: msgs, deletedNodes: nodes }
+  } catch {
+    return { deletedMessages: 0, deletedNodes: 0 }
+  }
+}
+
 const saveMessagesBatchTx = db.transaction((list) => {
   for (const message of list) {
     if (!message?.key?.id || !message?.message) continue
     const chat = message.key.remoteJid
-    if (!chat) continue
+    if (!chat || chat === 'status@broadcast') continue
     const keys = Object.keys(message.message)
     if (
       keys.length > 0 &&
@@ -214,6 +257,9 @@ const saveMessagesBatchTx = db.transaction((list) => {
   }
 })
 
+/**
+ * Binds `messages.upsert` listeners once per socket instance using transactional batch writes.
+ */
 export function bind(conn) {
   if (!conn) return conn
   if (global.__crmStoreBoundConns.has(conn)) return conn
@@ -279,6 +325,9 @@ function loadTargetSecret(chat, targetKey) {
   }
 }
 
+/**
+ * Decrypts SecretEncryptedMessage envelopes using stored message secrets via HKDF + AES-256-GCM.
+ */
 export function decryptSecretEnvelope(msg, chat) {
   try {
     const secret = msg?.message?.secretEncryptedMessage
@@ -324,6 +373,9 @@ export function decryptSecretEnvelope(msg, chat) {
   }
 }
 
+/**
+ * Truncates the WAL journal and closes the crmdb SQLite handle cleanly.
+ */
 export function close() {
   try {
     db.pragma('wal_checkpoint(TRUNCATE)')
@@ -342,6 +394,7 @@ export const crmstore = {
   loadNode,
   saveAdditionalNode,
   decryptSecretEnvelope,
+  pruneOldRecords,
   bind,
   close
 }

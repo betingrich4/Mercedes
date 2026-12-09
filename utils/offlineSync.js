@@ -1,3 +1,8 @@
+/**
+ * @file utils/offlineSync.js
+ * Socket guard for multi-batch offline catch-up draining and top-level status stanza acknowledgements.
+ */
+
 import logger from './logger.js'
 
 const OFFLINE_BATCH_SIZE = 100
@@ -12,18 +17,7 @@ function getChildNode(node, tag) {
 }
 
 /**
- * Fixes two upstream Baileys / elaina-baileys protocol bugs without patching node_modules:
- *
- * 1. Offline catch-up >100 stanza stall (WhiskeySockets/Baileys #2954 / #2926):
- *    Baileys sends only a single `<ib><offline_batch count="100"/></ib>` on `offline_preview`.
- *    When more than 100 offline stanzas are queued on WhatsApp's server, the server stops after
- *    batch #1 and holds BOTH the remaining backlog AND all new real-time messages indefinitely.
- *    This guard keeps requesting batches of 100 (plus an idle-stall watchdog) until `<ib><offline>` arrives.
- *
- * 2. Missing `<status>` stanza ACK (WhiskeySockets/Baileys #2858 / #2866):
- *    WhatsApp delivers some accounts' status updates as top-level `<status>` stanzas instead of
- *    `<message from="status@broadcast">`. Un-acked `<status>` stanzas cause `Stream Errored (ack)`
- *    (500 badSession) disconnects every ~50 minutes and infinite offline redelivery loops.
+ * Binds offline catch-up pacing and status stanza ACKs to prevent backlog stalls and ACK timeouts.
  */
 export function bindOfflineSyncGuard(sock, options = {}) {
   if (!sock?.ws || typeof sock.sendNode !== 'function') {
@@ -148,7 +142,7 @@ export function bindOfflineSyncGuard(sock, options = {}) {
     offlineDone = false
     inBatchCount = 0
     totalOfflineReceived = 0
-    // Baileys' own CB:ib,,offline_preview handler sends batch #1 automatically.
+    // Baileys sends the first offline_batch automatically when offline_preview arrives.
     batchesRequested = 1
     maxBatchWarned = false
     startedAt = Date.now()

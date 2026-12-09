@@ -1,3 +1,8 @@
+/**
+ * @file plugins/user/register.js
+ * Private-chat account registration command with PN/LID identity persistence.
+ */
+
 import store from '../../utils/store.js'
 import { getConfig } from '../../utils/myfunction.js'
 import { resolveIdentity, validateRegistrationInput } from '../../utils/accessManager.js'
@@ -7,7 +12,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   const botName = config.botName || 'Marimo'
   const identity = await resolveIdentity(conn, m.sender, m.senderAlt)
 
-  // 1. GUARD — cek registrasi lintas alias PN & LID.
+  // 1. Guard: reject already-registered accounts across PN/LID aliases and prompt on empty input.
   const registeredUser = store.getUser(identity.primaryJid, identity.altJid)
   if (registeredUser && registeredUser.registeredAt) {
     return await m.reply(
@@ -23,7 +28,6 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   const cleanText = (text || '').trim()
 
-  // Tampilkan panduan bila argumen kosong.
   if (!cleanText) {
     return await m.reply(
       `*Registrasi Pengguna*\n\n` +
@@ -39,7 +43,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — gunakan validator terintegrasi yang sama dengan manajemen user.
+  // 2. Validate: verify name length and numeric age range using shared validator.
   const validation = validateRegistrationInput(cleanText)
   if (!validation.ok) {
     if (validation.code === 'name_length') {
@@ -80,14 +84,14 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
 
   const { name, age } = validation
 
-  // 3. WORK — simpan profil pengguna ke database SQLite lengkap dengan PN & LID.
+  // 3. Work: persist user registration profile with PN and LID aliases.
   store.registerUser(identity.primaryJid, name, age, {
     pn: identity.pnJid,
     lid: identity.lidJid,
     altJid: identity.altJid
   })
 
-  // 4. DELIVER — kirim konfirmasi registrasi berhasil.
+  // 4. Deliver: confirm active registration details.
   return await m.reply(
     `*Registrasi Berhasil*\n\n` +
     `Akun kamu telah aktif di sistem ${botName}.\n\n` +

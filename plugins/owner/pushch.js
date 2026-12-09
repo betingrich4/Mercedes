@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/pushch.js
+ * Publishes text, media, View-Once extractions, PTT voice, and stickers to WhatsApp Channels.
+ */
+
 import {
   proto,
   prepareWAMessageMedia,
@@ -417,7 +422,7 @@ async function publishToChannel(conn, channelJid, built) {
 }
 
 const handler = async (m, { conn, args, command, usedPrefix }) => {
-  // 1. GUARD — tampilkan panduan lengkap bila target saluran kosong.
+  // 1. Guard: show channel push usage instructions when target argument is omitted.
   if (!args[0]) {
     return await m.reply(
       `*Kirim ke Saluran (Push Channel)*\n\n` +
@@ -434,7 +439,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — periksa format target saluran dan keberadaan konten.
+  // 2. Validate: check target channel format, source content, active state, and admin role.
   const target = parseChannelTarget(args[0])
   if (!target) {
     return await m.reply(
@@ -499,11 +504,11 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 3. WORK — bangun payload konten dan publikasikan ke saluran.
+  // 3. Work: convert/build channel-ready media or sticker payload and publish.
   const built = await buildChannelPayload(conn, source)
   await publishToChannel(conn, channel.jid, built)
 
-  // 4. DELIVER — kirim konfirmasi publikasi berhasil.
+  // 4. Deliver: confirm successful newsletter publication.
   return await m.reply(
     `*Publikasi Saluran Berhasil*\n\n` +
     `Konten telah dipublikasikan ke saluran tujuan.\n\n` +

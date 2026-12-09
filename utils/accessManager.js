@@ -1,3 +1,8 @@
+/**
+ * @file utils/accessManager.js
+ * Unified PN/LID identity resolver, duration parser, registration validator, and access gate.
+ */
+
 import fs from 'node:fs'
 import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasi/elaina-baileys'
 import store from './store.js'
@@ -25,7 +30,7 @@ export function blacklistTarget(identity, type, reason, durationMs = 0, blacklis
     targetName: identity.name,
     blacklistedBy
   })
-  // Permanent blacklist on a group also revokes any previous explicit whitelist.
+  // Permanent group blacklists revoke any prior explicit group whitelist.
   if (identity.isGroup && (!durationMs || durationMs <= 0)) {
     store.setChatWhitelist(identity.primaryJid, false, {
       type: 'group',
@@ -63,7 +68,7 @@ export function unblacklistTarget(identity) {
   }
 }
 
-export const MAX_DURATION_MS = 3650 * 24 * 60 * 60 * 1000 // 10 tahun
+export const MAX_DURATION_MS = 3650 * 24 * 60 * 60 * 1000
 export const PERMANENT_KEYWORDS = new Set(['0', 'perm', 'permanent', 'permanen'])
 export const CURRENT_CHAT_KEYWORDS = new Set(['here', 'sini', 'this', 'ini'])
 
@@ -77,7 +82,9 @@ const UNIT_MS = {
   w: 7 * 24 * 60 * 60 * 1000
 }
 
-// ─── DURATION PARSING & FORMATTING ────────────────────────────────────────────
+/**
+ * Parses compound duration strings (such as 1d12h or 2w) and permanent keywords into milliseconds.
+ */
 export function parseDuration(raw) {
   if (!raw || !String(raw).trim()) {
     return { ok: true, ms: 0, isPermanent: true }
@@ -175,7 +182,9 @@ export function formatRelativeTimeId(ms) {
   return formatDateTimeId(ms)
 }
 
-// ─── REGISTRATION VALIDATION (SHARED BY !register & !user add) ────────────────
+/**
+ * Validates and parses user registration arguments in `name.age` or `name age` format.
+ */
 export function validateRegistrationInput(rawText) {
   const clean = String(rawText || '').trim()
   if (!clean) {
@@ -219,7 +228,9 @@ export function validateRegistrationInput(rawText) {
   return { ok: true, name, age }
 }
 
-// ─── PHONE, JID & TARGET TOKEN PARSING ────────────────────────────────────────
+/**
+ * Normalizes a JID safely without throwing on malformed inputs.
+ */
 export function normalizeJidSafe(jid) {
   if (!jid || typeof jid !== 'string') return ''
   const trimmed = jid.trim()
@@ -288,7 +299,9 @@ export function parseTargetToken(token) {
   return { kind: 'invalid', raw: clean }
 }
 
-// ─── ASYNC PN <-> LID IDENTITY HYDRATION ──────────────────────────────────────
+/**
+ * Resolves full PN, LID, alias, and display metadata for a user or group target.
+ */
 export async function resolveIdentity(sock, rawJid, extraAlt = null) {
   const inputJid = normalizeJidSafe(rawJid)
   const altNorm = normalizeJidSafe(extraAlt)
@@ -423,7 +436,9 @@ export function isProtectedTarget(sock, identity) {
   return false
 }
 
-// ─── UNIFIED COMMAND TARGET RESOLVER ──────────────────────────────────────────
+/**
+ * Resolves a command target using index reference, quoted sender, mention, token, or chat fallback.
+ */
 export function resolveCommandTarget(m, args, options = {}) {
   const {
     allowCurrentGroupFallback = false,
@@ -450,7 +465,6 @@ export function resolveCommandTarget(m, args, options = {}) {
 
   const firstArg = String(workingArgs[0] || '').trim()
 
-  // 1. Explicit #index reference against a provided list.
   if (firstArg.startsWith('#') && Array.isArray(indexList)) {
     const parsed = parseTargetToken(firstArg)
     if (parsed.kind !== 'index') {
@@ -478,7 +492,6 @@ export function resolveCommandTarget(m, args, options = {}) {
     }
   }
 
-  // 2. Quoted sender (unless forcedScope === 'chat' or user passed explicit group/here target).
   if (m.quoted?.sender && forcedScope !== 'chat') {
     const firstParsed = parseTargetToken(firstArg)
     const firstIsExplicitDifferentTarget =
@@ -494,7 +507,6 @@ export function resolveCommandTarget(m, args, options = {}) {
     }
   }
 
-  // 3. Explicit @mention.
   if (m.mentionedJid && m.mentionedJid.length > 0 && forcedScope !== 'chat') {
     const rest = firstArg.startsWith('@') ? workingArgs.slice(1) : workingArgs
     return {
@@ -506,7 +518,6 @@ export function resolveCommandTarget(m, args, options = {}) {
     }
   }
 
-  // 4. Parse first token (here/sini, @g.us, @lid, @s.whatsapp.net, phone number).
   if (firstArg) {
     const parsed = parseTargetToken(firstArg)
 
@@ -536,7 +547,7 @@ export function resolveCommandTarget(m, args, options = {}) {
       }
     }
 
-    // In a group (or forcedScope === 'chat'), a duration token as first arg targets the current chat.
+    // Treat a leading duration token inside a group or chat scope as targeting the current chat.
     if (
       allowDurationAsFirstArg &&
       isDurationToken(firstArg) &&
@@ -554,7 +565,6 @@ export function resolveCommandTarget(m, args, options = {}) {
     return { ok: false, code: 'invalid_target', raw: firstArg }
   }
 
-  // 5. Empty arguments fallback to current group or current chat if enabled.
   if (forcedScope === 'chat' || allowCurrentChatFallback || (allowCurrentGroupFallback && m.isGroup)) {
     return {
       ok: true,
@@ -568,7 +578,9 @@ export function resolveCommandTarget(m, args, options = {}) {
   return { ok: false, code: 'missing_target' }
 }
 
-// ─── PAGINATION HELPER ────────────────────────────────────────────────────────
+/**
+ * Slices a list into bounded pagination metadata and items.
+ */
 export function paginateList(items, pageRaw, pageSize = 10) {
   const list = Array.isArray(items) ? items : []
   const totalItems = list.length
@@ -597,19 +609,20 @@ export function paginateList(items, pageRaw, pageSize = 10) {
   }
 }
 
-// ─── INTEGRATED INCOMING ACCESS GATE (CALLED BY handler.js) ───────────────────
+/**
+ * Enforces owner bypass, chat/user blacklists, mute rules, and registration checks on incoming commands.
+ */
 export async function evaluateIncomingAccess(sock, m, command, matchedPlugin, groupMetadata = null) {
   const config = getConfig()
   const now = Date.now()
   const senderAlt = m.senderAlt || null
 
-  // Hydrate PN <-> LID and ensure owner detection works seamlessly on @lid too.
+  // Hydrate PN <-> LID so owner recognition works identically across @lid and @s.whatsapp.net.
   const identity = await resolveIdentity(sock, m.sender, senderAlt)
   if (!m.isOwner && isProtectedTarget(sock, identity)) {
     m.isOwner = true
   }
 
-  // Record lightweight chat & user activity on matched commands.
   const chatName = m.isGroup
     ? (groupMetadata?.subject || store.getGroupSubject(m.chat) || null)
     : (identity.name || m.pushName || null)
@@ -625,12 +638,10 @@ export async function evaluateIncomingAccess(sock, m, command, matchedPlugin, gr
     isCommand: true
   })
 
-  // Owners bypass blacklist, mute, and registration gates.
   if (m.isOwner) {
     return { allowed: true, identity }
   }
 
-  // 1. Chat blacklist gate (explicit blacklist + default-deny policy for all non-whitelisted groups).
   const chatBan = store.getBlacklist(m.chat)
   if (chatBan) {
     return { allowed: false, reason: 'chat_blacklist', entry: chatBan, identity }
@@ -639,19 +650,16 @@ export async function evaluateIncomingAccess(sock, m, command, matchedPlugin, gr
     return { allowed: false, reason: 'group_default_blacklist', identity }
   }
 
-  // 2. User blacklist gate across ALL PN <-> LID aliases.
   const userBan = store.getBlacklist(m.sender, identity.altJid)
   if (userBan) {
     return { allowed: false, reason: 'user_blacklist', entry: userBan, identity }
   }
 
-  // 3. Chat mute gate (auto-expires mutedUntil).
   const chatSetting = store.getChat(m.chat)
   if (chatSetting?.muted === 1) {
     return { allowed: false, reason: 'chat_muted', chatSetting, identity }
   }
 
-  // 4. Unified PN <-> LID registration gate (respects per-chat bypassRegister flag).
   const isRegisterCommand = ['register', 'reg'].includes(command) || matchedPlugin?.unregistered === true
   if (!isRegisterCommand && !chatSetting?.bypassRegister) {
     const registeredUser = store.getUser(m.sender, identity.altJid)

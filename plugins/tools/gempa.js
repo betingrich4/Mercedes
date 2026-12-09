@@ -1,3 +1,8 @@
+/**
+ * @file plugins/tools/gempa.js
+ * Fetches latest BMKG earthquake data and manages per-chat real-time alert subscriptions.
+ */
+
 import store from '../../utils/store.js'
 import { fetchBuffer } from '../../utils/myfunction.js'
 
@@ -7,7 +12,7 @@ const OFF_ARGS = ['off', 'nonaktif', 'disable']
 const handler = async (m, { conn, args, command, usedPrefix }) => {
   const subCmd = (args[0] || '').trim().toLowerCase()
 
-  // 1. VALIDATE — tolak subperintah yang tidak dikenali secara jelas.
+  // 2. Validate: reject unrecognized subcommands.
   if (subCmd && !ON_ARGS.includes(subCmd) && !OFF_ARGS.includes(subCmd) && subCmd !== 'status') {
     return await m.reply(
       `*Subperintah Tidak Valid*\n\n` +
@@ -20,7 +25,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // Kontrol notifikasi gempa otomatis untuk chat ini.
+  // Subcommand: toggle or query automatic earthquake notifications for this chat.
   if (ON_ARGS.includes(subCmd)) {
     if (m.isGroup && !m.isAdmin && !m.isOwner) {
       return await m.reply(
@@ -67,7 +72,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
     )
   }
 
-  // 2. WORK — ambil data gempa terkini & peta guncangan resmi BMKG.
+  // 3. Work: retrieve latest seismic telemetry and shakemap graphic from BMKG.
   const jsonBuffer = await fetchBuffer('https://data.bmkg.go.id/DataMKG/TEWS/autogempa.json')
   const data = JSON.parse(jsonBuffer.toString('utf-8'))
   const gempa = data?.Infogempa?.gempa
@@ -79,7 +84,7 @@ const handler = async (m, { conn, args, command, usedPrefix }) => {
   const shakemapUrl = `https://data.bmkg.go.id/DataMKG/TEWS/${gempa.Shakemap}`
   const imageBuffer = await fetchBuffer(shakemapUrl)
 
-  // 3. DELIVER — kirim peta shakemap HD beserta ringkasan gempa.
+  // 4. Deliver: send HD shakemap image with seismic summary caption.
   const caption =
     `*Info Gempa Terkini BMKG*\n\n` +
     `- Waktu : \`${gempa.Tanggal}, ${gempa.Jam}\`\n` +

@@ -1,8 +1,15 @@
+/**
+ * @file plugins/fun/brat.js
+ * Generates local white Brat-style text stickers rendered with Canvas and Sharp.
+ */
+
 import { createCanvas } from '@napi-rs/canvas'
 import sharp from 'sharp'
 import { createSticker } from '../../utils/sticker.js'
 
-// Word-wrap text into lines that fit within maxWidth at the active canvas font.
+/**
+ * Word-wraps text into lines that fit within `maxWidth` for the current canvas font.
+ */
 function wrapLines(ctx, text, maxWidth) {
   const words = text.trim().split(/\s+/)
   const lines = []
@@ -21,7 +28,9 @@ function wrapLines(ctx, text, maxWidth) {
   return lines
 }
 
-// Render an authentic Brat-style 512x512 PNG locally using @napi-rs/canvas + subtle Gaussian blur.
+/**
+ * Renders a 512x512 Brat-style PNG locally with adaptive sizing and soft blur.
+ */
 async function renderBratImage(text, { bgColor = '#ffffff', textColor = '#000000' } = {}) {
   const size = 512
   const padding = 36
@@ -34,7 +43,6 @@ async function renderBratImage(text, { bgColor = '#ffffff', textColor = '#000000
   ctx.fillStyle = bgColor
   ctx.fillRect(0, 0, size, size)
 
-  // Find the largest font size that fits cleanly inside the 512x512 canvas.
   let fontSize = 110
   let lines = []
   while (fontSize >= 24) {
@@ -56,7 +64,7 @@ async function renderBratImage(text, { bgColor = '#ffffff', textColor = '#000000
     const words = line.split(' ')
     const y = startY + i * lineHeight
 
-    // Justify multi-word lines for the classic stretched Brat album cover typography.
+    // Justify intermediate multi-word lines to match classic Brat cover spacing.
     if (words.length > 1 && i < lines.length - 1) {
       const totalWordsWidth = words.reduce((sum, w) => sum + ctx.measureText(w).width, 0)
       const gap = (maxWidth - totalWordsWidth) / (words.length - 1)
@@ -77,7 +85,7 @@ async function renderBratImage(text, { bgColor = '#ffffff', textColor = '#000000
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan saat teks kosong.
+  // 1. Guard: display usage instructions on empty input.
   if (!cleanText) {
     return await m.reply(
       `*Stiker Brat*\n\n` +
@@ -91,7 +99,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak teks yang melebihi batas karakter.
+  // 2. Validate: enforce 100-character limit.
   if (cleanText.length > 100) {
     return await m.reply(
       `*Teks Terlalu Panjang*\n\n` +
@@ -101,11 +109,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — render gambar lokal dan konversi ke stiker WebP.
+  // 3. Work: render PNG locally and convert to WebP sticker.
   const imageBuffer = await renderBratImage(cleanText, { bgColor: '#ffffff', textColor: '#000000' })
   const stickerBuffer = await createSticker(imageBuffer)
 
-  // 4. DELIVER — kirim stiker hasil konversi.
+  // 4. Deliver: send sticker reply.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 

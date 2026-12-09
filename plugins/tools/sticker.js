@@ -1,10 +1,15 @@
+/**
+ * @file plugins/tools/sticker.js
+ * Converts static images and short videos into EXIF-tagged WhatsApp WebP stickers.
+ */
+
 import { createSticker } from '../../utils/sticker.js'
 import { downloadMedia } from '../../utils/myfunction.js'
 
 const MAX_VIDEO_SECONDS = 10
 
 const handler = async (m, { conn, usedPrefix, command }) => {
-  // 1. GUARD — periksa keberadaan gambar atau video pada pesan atau balasan.
+  // 1. Guard: require a direct or quoted image or video payload.
   const quoted = m.quoted
   const targetMsg = quoted ? quoted.msg : m.msg
   const targetType = quoted ? quoted.type : m.type
@@ -35,7 +40,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak video yang durasinya melebihi batas.
+  // 2. Validate: enforce maximum 10-second duration on video inputs.
   const videoNode = targetMsg?.videoMessage || targetMsg
   const durationSec = Number(videoNode?.seconds || 0)
 
@@ -48,12 +53,12 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — unduh media dan konversi ke WebP dengan metadata EXIF.
+  // 3. Work: download source media and encode WebP sticker with EXIF metadata.
   const mediaType = hasVideo ? 'video' : 'image'
   const mediaBuffer = await downloadMedia(targetMsg, mediaType)
   const stickerBuffer = await createSticker(mediaBuffer, { isVideo: hasVideo })
 
-  // 4. DELIVER — kirim stiker hasil konversi.
+  // 4. Deliver: send generated WebP sticker.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 

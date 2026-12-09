@@ -1,3 +1,8 @@
+/**
+ * @file handler.js
+ * High-speed message dispatcher with O(1) command lookup, deduplication, and access checks.
+ */
+
 import { jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 import logger from './utils/logger.js'
 import store from './utils/store.js'
@@ -17,17 +22,22 @@ const STALE_MESSAGE_MAX_AGE_MS = 45 * 1000
 const CLOCK_SKEW_TOLERANCE_MS = 2 * 1000
 const GROUP_CACHE_TTL_MS = 5 * 60 * 1000
 
+/**
+ * Records the latest socket connection timestamp for stale message filtering.
+ */
 export function markSocketConnected() {
   LAST_CONNECTED_AT = Date.now()
 }
 
-// ─── O(1) COMMAND LOOKUP INDEX (AUTO-REBUILT ON HOT RELOAD) ───────────────────
 let indexedPluginsRef = null
 let indexedPluginsSize = -1
 let commandIndexDirty = true
 let stringCommandMap = new Map()
 let regexCommandList = []
 
+/**
+ * Marks the O(1) command index dirty so it rebuilds on the next dispatch.
+ */
 export function invalidateCommandIndex() {
   commandIndexDirty = true
 }
@@ -75,7 +85,9 @@ function resolveCommandPlugin(plugins, command) {
   return null
 }
 
-// Safely extract millisecond timestamp from number, string, bigint, or protobuf Long ({ low, high }).
+/**
+ * Extracts a millisecond timestamp from numbers, bigints, strings, or protobuf Long objects.
+ */
 function extractTimestampMs(rawTs) {
   if (rawTs == null) return 0
   let sec = 0
@@ -96,7 +108,9 @@ function extractTimestampMs(rawTs) {
   return sec > 1e12 ? sec : sec * 1000
 }
 
-// ─── CACHE VIEW-ONCE MESSAGES ON ARRIVAL (ExtracViewOnceMessageTYPE) ──────────
+/**
+ * Pre-caches incoming View-Once messages asynchronously without blocking dispatch.
+ */
 async function cacheIncomingViewOnce(sock, rawM, m) {
   try {
     await cacheViewOnceMessage(sock, {
@@ -109,9 +123,32 @@ async function cacheIncomingViewOnce(sock, rawM, m) {
   }
 }
 
-// ─── IN-FLIGHT DEDUPLICATED GROUP METADATA CACHE (RAM + SQLITE SYNC) ─────────
+const MAX_GROUP_CACHE = 300
 const groupCache = new Map()
 const groupInFlight = new Map()
+
+function setHandlerGroupCache(chat, data) {
+  if (!chat || !data) return
+  if (groupCache.has(chat)) groupCache.delete(chat)
+  else if (groupCache.size >= MAX_GROUP_CACHE) {
+    const oldest = groupCache.keys().next().value
+    groupCache.delete(oldest)
+  }
+  groupCache.set(chat, { data, timestamp: Date.now() })
+}
+
+/**
+ * Clears cached group metadata from both handler RAM cache and store RAM cache.
+ */
+export function invalidateGroupCache(chat) {
+  if (!chat) {
+    groupCache.clear()
+    store.invalidateGroupMetadata?.()
+    return
+  }
+  groupCache.delete(chat)
+  store.invalidateGroupMetadata?.(chat)
+}
 
 function getCachedGroupOnly(chat) {
   const cached = groupCache.get(chat)
@@ -120,19 +157,22 @@ function getCachedGroupOnly(chat) {
   }
   const fromDb = store.getGroupMetadata(chat)
   if (fromDb) {
-    groupCache.set(chat, { data: fromDb, timestamp: Date.now() })
+    setHandlerGroupCache(chat, fromDb)
     return fromDb
   }
   return null
 }
 
+/**
+ * Resolves group metadata using TTL RAM cache and deduplicated in-flight network queries.
+ */
 async function resolveGroupMetadata(sock, chat) {
   const cached = groupCache.get(chat)
   if (cached && Date.now() - cached.timestamp < GROUP_CACHE_TTL_MS) {
     return cached.data
   }
 
-  // Deduplicate simultaneous network IQ calls for the same group.
+  // Share a single pending IQ request when concurrent messages arrive for the same group.
   if (groupInFlight.has(chat)) {
     return await groupInFlight.get(chat)
   }
@@ -141,7 +181,7 @@ async function resolveGroupMetadata(sock, chat) {
     try {
       const data = await sock.groupMetadata(chat)
       if (data) {
-        groupCache.set(chat, { data, timestamp: Date.now() })
+        setHandlerGroupCache(chat, data)
         store.saveGroupMetadata(chat, data)
       }
       return data
@@ -156,6 +196,9 @@ async function resolveGroupMetadata(sock, chat) {
   return await fetchPromise
 }
 
+/**
+ * Processes an incoming WhatsApp message, applying caching, access gates, and plugin execution.
+ */
 export async function handleMessages(sock, rawM, plugins) {
   if (!rawM.message && !rawM.key?.isViewOnce) return
 
@@ -163,15 +206,13 @@ export async function handleMessages(sock, rawM, plugins) {
   if (chat === 'status@broadcast') return
 
   const msgId = rawM.key?.id
-  // Ultra-fast RAM dedup check first (zero SQLite I/O for duplicate notifications).
+  // Skip SQLite lookup first using RAM-only deduplication for high-frequency duplicate frames.
   if (msgId && store.isMessageProcessed(chat, msgId, false)) return
 
   const m = smsg(sock, rawM)
   const config = getConfig()
 
-  // ─── VIEW-ONCE CACHING (BEFORE AGE GUARD, NON-BLOCKING) ────────────────────
-  // Record <unavailable type="view_once"> stubs for clear diagnostics, and cache real payloads
-  // without locking `store.markMessageProcessed` so captioned `!rvo` commands still execute.
+  // Cache View-Once payloads before age filtering without writing processed locks so captioned !rvo still runs.
   if (m.isViewOnce) {
     if (isUnavailableViewOnceStub(rawM)) {
       recordUnavailableViewOnce(rawM)
@@ -188,7 +229,6 @@ export async function handleMessages(sock, rawM, plugins) {
   if (msgTimestamp < readyCutoff) return
   if (now - msgTimestamp > STALE_MESSAGE_MAX_AGE_MS) return
 
-  // ─── FAST-PATH PREFIX CHECK BEFORE NETWORK / SQLITE WORK ───────────────────
   const activePrefixes = config.prefix?.multi
     ? (Array.isArray(config.prefix?.list) && config.prefix.list.length > 0 ? config.prefix.list : ['!'])
     : [config.prefix?.single || '!']
@@ -204,7 +244,7 @@ export async function handleMessages(sock, rawM, plugins) {
     }
   }
 
-  // Non-command messages exit immediately with zero SQLite disk writes & zero groupMetadata IQ!
+  // Exit early on non-command messages to avoid unnecessary SQLite writes and group metadata queries.
   if (!matchedPrefix) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
     const cachedGroup = m.isGroup ? getCachedGroupOnly(chat) : null
@@ -216,7 +256,6 @@ export async function handleMessages(sock, rawM, plugins) {
   const command = (parts.shift() || '').toLowerCase()
   if (!command) return
 
-  // O(1) command lookup
   const matchedPlugin = resolveCommandPlugin(plugins, command)
   if (!matchedPlugin) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
@@ -225,7 +264,7 @@ export async function handleMessages(sock, rawM, plugins) {
     return
   }
 
-  // Persistent SQLite dedup ONLY for matched commands (prevents restart/lag replay with 95% fewer disk writes).
+  // Persist deduplication to SQLite only for matched commands to minimize WAL disk I/O.
   if (msgId) {
     if (store.isMessageProcessed(chat, msgId, true)) return
     store.markMessageProcessed(chat, msgId, true)
@@ -234,7 +273,7 @@ export async function handleMessages(sock, rawM, plugins) {
   const args = parts
   const text = args.join(' ')
 
-  // Lazy groupMetadata resolution (only when command actually needs admin/group checks or in groups)
+  // Resolve group metadata lazily only for group chats and refresh when admin privileges are checked.
   let groupMetadata = null
   let isAdmin = false
   let isBotAdmin = false
@@ -268,7 +307,6 @@ export async function handleMessages(sock, rawM, plugins) {
   m.commandName = command
   m.usedPrefix = matchedPrefix
 
-  // ─── INTEGRATED ACCESS GATE (BLACKLIST, MUTE, PN↔LID IDENTITY & REGISTRATION) ─
   const access = await evaluateIncomingAccess(sock, m, command, matchedPlugin, groupMetadata)
   if (!access.allowed) {
     if (access.reason === 'unregistered_warn' && access.warningText) {

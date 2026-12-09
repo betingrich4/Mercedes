@@ -1,9 +1,14 @@
+/**
+ * @file plugins/tools/livephoto.js
+ * Converts short videos into native WhatsApp Motion Photos (imgvid).
+ */
+
 import { downloadMedia, prepareLivePhotoMedia } from '../../utils/myfunction.js'
 
 const MAX_LIVEPHOTO_SECONDS = 30
 
 const handler = async (m, { conn, usedPrefix, command }) => {
-  // 1. GUARD — periksa keberadaan video pada pesan atau balasan.
+  // 1. Guard: require a direct or quoted video message.
   const quoted = m.quoted
   const targetMsg = quoted ? quoted.msg : m.msg
   const targetType = quoted ? quoted.type : m.type
@@ -30,7 +35,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak video yang durasinya melebihi batas.
+  // 2. Validate: enforce maximum 30-second video duration.
   const videoNode = targetMsg?.videoMessage || targetMsg
   const durationSec = Number(videoNode?.seconds || 0)
 
@@ -42,11 +47,11 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — unduh video lalu optimasi H.264 HD dan ambil frame awal.
+  // 3. Work: download video and encode H.264 stream with initial keyframe thumbnail.
   const rawVideoBuffer = await downloadMedia(targetMsg, 'video')
   const { videoBuffer, thumbBuffer } = await prepareLivePhotoMedia(rawVideoBuffer)
 
-  // 4. DELIVER — kirim sebagai pesan Live Photo (imgvid).
+  // 4. Deliver: send paired image and video payload as Live Photo.
   return await conn.sendMessage(
     m.chat,
     {

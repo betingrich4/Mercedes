@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/listblacklist.js
+ * Lists active user and chat blacklists with filtering, search, and consistent #index IDs.
+ */
+
 import store from '../../utils/store.js'
 import {
   isDefaultGroupBlacklistEnabled,
@@ -33,7 +38,7 @@ const handler = async (m, { args, usedPrefix, command }) => {
   let searchQuery = ''
   let pageRaw = null
 
-  // 1. VALIDATE — parse mode filter, pencarian, atau nomor halaman secara ketat.
+  // 2. Validate: parse filter mode, search keyword, or page number strictly.
   if (firstLower && SEARCH_KEYWORDS.has(firstLower)) {
     searchQuery = args.slice(1).join(' ').trim()
     if (!searchQuery) {
@@ -64,7 +69,7 @@ const handler = async (m, { args, usedPrefix, command }) => {
     if (args[1]) pageRaw = args[1]
   }
 
-  // 2. WORK — ambil daftar global (untuk referensi nomor urut #id konsisten) & daftar terfilter.
+  // 3. Work: build global #index map alongside filtered entries for quick !unblacklist targeting.
   const allActive = store.listBlacklists()
   const globalIndexMap = new Map()
   allActive.forEach((row, idx) => globalIndexMap.set(row.targetJid, idx + 1))
@@ -113,7 +118,7 @@ const handler = async (m, { args, usedPrefix, command }) => {
     )
   }
 
-  // 3. DELIVER — susun ringkasan statistik + daftar bernomor #id siap pakai untuk !unblacklist #id.
+  // 4. Deliver: send blacklist summary statistics and paginated #index list.
   const userTotal = allActive.filter((r) => r.type === 'user').length
   const chatTotal = allActive.filter((r) => r.type === 'chat').length
   const permTotal = allActive.filter((r) => !r.expiresAt || r.expiresAt <= 0).length

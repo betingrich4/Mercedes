@@ -1,3 +1,8 @@
+/**
+ * @file utils/logger.js
+ * Structured ANSI terminal logger for socket lifecycle, message events, and commands.
+ */
+
 import fs from 'node:fs'
 import path from 'node:path'
 import { getContentType } from '@rexxhayanasi/elaina-baileys'
@@ -6,9 +11,9 @@ import { detectViewOnce, getMessageContent } from './myfunction.js'
 function getAppVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'))
-    return String(pkg.version || '1.8.0').trim()
+    return String(pkg.version || '2.0.0').trim()
   } catch {
-    return '1.8.0'
+    return '2.0.0'
   }
 }
 
@@ -25,6 +30,9 @@ const c = {
   magenta: '\x1b[35m'
 }
 
+/**
+ * Terminal logging facade for system banners, pairing codes, errors, events, and commands.
+ */
 export const logger = {
   success: (text) => console.log(`${c.green}[+]  Success${c.reset}    ${c.dim}➜${c.reset} ${text}`),
   failed:  (text) => console.log(`${c.red}[-]  Failed${c.reset}     ${c.dim}➜${c.reset} ${text}`),

@@ -1,3 +1,8 @@
+/**
+ * @file utils/hotreload.js
+ * Recursive file watcher with syntax validation for live plugin reloads and supervisor restarts.
+ */
+
 import fs from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -28,12 +33,16 @@ function isIgnoredPath(relPath) {
   return false
 }
 
-// Normalize plugin map key identically to loadPlugins() relative path format.
+/**
+ * Normalizes a module path into a workspace-relative plugin registry key.
+ */
 export function normalizePluginKey(filePath) {
   return path.relative(process.cwd(), path.resolve(filePath))
 }
 
-// Verify JavaScript syntax via `node --check` before reloading or restarting.
+/**
+ * Validates JavaScript syntax using Node before hot-reloading or restarting workers.
+ */
 async function checkJsSyntax(absPath) {
   try {
     await execFileAsync(process.execPath, ['--check', absPath], { timeout: 8000 })
@@ -44,7 +53,9 @@ async function checkJsSyntax(absPath) {
   }
 }
 
-// Watch a directory recursively (native on Windows/macOS, with recursive subfolder fallback on Linux).
+/**
+ * Watches a root directory recursively, falling back to per-subdirectory watchers on Linux.
+ */
 function watchRecursive(rootDir, onEvent) {
   const watchers = []
 
@@ -97,11 +108,7 @@ function watchRecursive(rootDir, onEvent) {
 }
 
 /**
- * Starts the automatic file-change hot reloader:
- * - plugins/**\/*.js : instant in-process reload / mount / unmount (zero WhatsApp disconnect)
- * - config.json      : instant JSON validation & reload notification (zero WhatsApp disconnect)
- * - handler.js       : instant in-process handler swap after syntax check (zero WhatsApp disconnect)
- * - utils/** & index.js: syntax-checked graceful restart via built-in supervisor (zero stale ESM cache)
+ * Starts the hot-reload watcher for plugins, config, handler, utils, and core entrypoints.
  */
 export function startHotReloader({
   plugins,
@@ -198,7 +205,7 @@ export function startHotReloader({
       const changedList = [...pendingCoreFiles]
       pendingCoreFiles = new Set()
 
-      // Verify syntax of every modified core JS file before restarting the runtime.
+      // Gate core restarts behind syntax verification so invalid edits cannot crash-loop the supervisor.
       for (const rel of changedList) {
         const full = path.resolve(rootDir, rel)
         if (!fs.existsSync(full)) continue

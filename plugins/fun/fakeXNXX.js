@@ -1,3 +1,8 @@
+/**
+ * @file plugins/fun/fakeXNXX.js
+ * Generates local XNXX-style dark blue comment card stickers using Canvas.
+ */
+
 import { createCanvas } from '@napi-rs/canvas'
 import { createSticker } from '../../utils/sticker.js'
 
@@ -19,17 +24,17 @@ function wrapText(ctx, text, maxWidth) {
   return lines
 }
 
-// Render an XNXX-style dark blue comment card locally as a 512x512 PNG.
+/**
+ * Renders a dark-blue XNXX-style comment card locally on a transparent 512x512 PNG canvas.
+ */
 function renderCommentCard({ name, quote, likes, dislikes }) {
   const width = 512
   const height = 512
   const canvas = createCanvas(width, height)
   const ctx = canvas.getContext('2d')
 
-  // Outer transparent padding for crisp sticker framing
   ctx.clearRect(0, 0, width, height)
 
-  // Comment card box
   const cardX = 18
   const cardY = 120
   const cardW = width - 36
@@ -44,7 +49,6 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
   ctx.fill()
   ctx.stroke()
 
-  // Header bar with avatar badge & username
   const avatarX = cardX + 24
   const avatarY = cardY + 24
   ctx.fillStyle = '#1a3a9c'
@@ -68,7 +72,6 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
   ctx.font = '15px Arial, Helvetica, sans-serif'
   ctx.fillText('just now', avatarX + 52, avatarY + 32)
 
-  // Divider line
   ctx.strokeStyle = 'rgba(255,255,255,0.14)'
   ctx.lineWidth = 1
   ctx.beginPath()
@@ -76,7 +79,6 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
   ctx.lineTo(cardX + cardW - 20, cardY + 78)
   ctx.stroke()
 
-  // Quote body (auto-sized to fit up to 4 lines cleanly)
   const textMaxW = cardW - 48
   let fontSize = 24
   let lines = []
@@ -94,7 +96,6 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
     ctx.fillText(lines[i], cardX + 24, cardY + 94 + i * lineHeight)
   }
 
-  // Footer: likes & dislikes badges
   const footerY = cardY + cardH - 46
   ctx.font = 'bold 18px Arial, Helvetica, sans-serif'
 
@@ -114,7 +115,7 @@ function renderCommentCard({ name, quote, likes, dislikes }) {
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan saat input kosong atau tanpa pemisah "|".
+  // 1. Guard: display usage guide on empty input or missing delimiter.
   if (!cleanText) {
     return await m.reply(
       `*Stiker Komentar Fake XNXX*\n\n` +
@@ -141,7 +142,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — periksa field wajib, panjang teks, dan format angka.
+  // 2. Validate: check required name/quote fields, length limits, and non-negative integer counts.
   const [name = '', quote = '', likesRaw = '', dislikesRaw = ''] = cleanText.split('|').map((v) => v.trim())
 
   if (!name || !quote) {
@@ -180,13 +181,13 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — render kartu komentar lokal dan konversi ke stiker WebP.
+  // 3. Work: render comment card image locally and convert to WebP sticker.
   const safeLikes = likesRaw ? parseInt(likesRaw, 10) : 0
   const safeDislikes = dislikesRaw ? parseInt(dislikesRaw, 10) : 0
   const imageBuffer = renderCommentCard({ name, quote, likes: safeLikes, dislikes: safeDislikes })
   const stickerBuffer = await createSticker(imageBuffer)
 
-  // 4. DELIVER — kirim stiker hasil konversi.
+  // 4. Deliver: send generated sticker reply.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 

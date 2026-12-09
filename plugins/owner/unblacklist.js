@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/unblacklist.js
+ * Owner command to remove user/chat blacklists by #index, target, expired sweep, or scope reset.
+ */
+
 import store from '../../utils/store.js'
 import {
   isDefaultGroupBlacklistEnabled,
@@ -10,7 +15,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
   const firstLower = String(args[0] || '').trim().toLowerCase()
   const secondLower = String(args[1] || '').trim().toLowerCase()
 
-  // 1. SUBPERINTAH PEMBERSIHAN MASSAL / KEDALUWARSA.
+  // Subcommand: purge expired or scoped blacklist entries in bulk.
   if (firstLower === 'expired' || firstLower === 'kedaluwarsa') {
     const cleaned = store.clearBlacklists('expired')
     return await m.reply(
@@ -66,7 +71,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
     )
   }
 
-  // 2. GUARD & VALIDATE — dukung #nomor dari !listblacklist, reply, mention, nomor, JID, here, atau grup saat ini.
+  // 1. Guard & 2. Validate: resolve #index, reply, mention, number, JID, here, or current group.
   const activeList = store.listBlacklists()
   const resolved = resolveCommandTarget(m, args, {
     allowCurrentGroupFallback: true,
@@ -126,7 +131,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — hidrasi identitas, hapus entri lintas alias, dan izinkan grup bila mode default blacklist aktif.
+  // 3. Work: hydrate PN/LID identity, clear alias entries, and whitelist group if default-deny is enabled.
   const identity = await resolveIdentity(conn, resolved.targetJid, resolved.altJid)
   const outcome = unblacklistTarget(identity)
 
@@ -169,7 +174,7 @@ const handler = async (m, { conn, args, usedPrefix, command }) => {
   }
   lines.push(`- Status : \`${outcome.whitelistedNow ? 'Diizinkan (Whitelist Grup)' : 'Diizinkan Kembali'}\``)
 
-  // 4. DELIVER — kirim konfirmasi lengkap.
+  // 4. Deliver: send unblacklist confirmation details.
   return await m.reply(lines.join('\n'))
 }
 

@@ -1,3 +1,8 @@
+/**
+ * @file index.js
+ * Application bootstrap, supervisor loop, and resilient WhatsApp socket runtime.
+ */
+
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
@@ -7,7 +12,9 @@ import { stdin as input, stdout as output } from 'node:process'
 
 const HOT_RESTART_EXIT_CODE = 75
 
-// ─── LIGHTWEIGHT FOREGROUND SUPERVISOR (ZERO DB LOCK / WINDOWS CMD FRIENDLY) ──
+/**
+ * Supervises the worker process and restarts it cleanly on hot-restart exits.
+ */
 async function runSupervisor() {
   let child = null
   let shuttingDown = false
@@ -46,7 +53,9 @@ async function runSupervisor() {
   }
 }
 
-// ─── SUPPRESS NOISY LIBSIGNAL SESSION DUMPS ──────────────────────────────────
+/**
+ * Suppresses verbose libsignal session dump logs that clutter terminal output.
+ */
 const LIBSIGNAL_NOISE_PATTERNS = [
   'Closing session:',
   'Opening session:',
@@ -73,6 +82,9 @@ const isLibsignalNoise = (args) => {
   return false
 }
 
+/**
+ * Wraps global console methods to filter noisy libsignal session entries.
+ */
 function installConsoleNoiseFilter() {
   for (const method of ['log', 'info', 'warn', 'error']) {
     const original = console[method].bind(console)
@@ -83,6 +95,9 @@ function installConsoleNoiseFilter() {
   }
 }
 
+/**
+ * Prompts interactive CLI input and closes the readline interface immediately after use.
+ */
 async function promptInput(questionText) {
   const rl = readline.createInterface({ input, output })
   try {
@@ -92,11 +107,13 @@ async function promptInput(questionText) {
   }
 }
 
-// ─── WORKER RUNTIME ──────────────────────────────────────────────────────────
+/**
+ * Initializes hooks, persistent stores, plugins, watchdogs, and socket lifecycle.
+ */
 async function startWorker() {
   installConsoleNoiseFilter()
 
-  // Register ESM companion platform hook BEFORE loading @rexxhayanasi/elaina-baileys.
+  // Must run before importing @rexxhayanasi/elaina-baileys so the ESM loader intercepts validate-connection.js.
   const companionPlatformMod = await import('./utils/companionPlatform.js')
   const {
     installCompanionPlatformHook,
@@ -169,10 +186,11 @@ async function startWorker() {
   const ffmpeg = ffmpegMod.default
   const ffmpegPath = ffmpegPathMod.default
 
-  // Hot-swappable handler references (updated in-process whenever handler.js changes)
+  // Hot-swappable handler references updated live when handler.js reloads.
   let activeHandleMessages = handlerMod.handleMessages
   let activeMarkSocketConnected = handlerMod.markSocketConnected
   let activeInvalidateCommandIndex = handlerMod.invalidateCommandIndex
+  let activeInvalidateGroupCache = handlerMod.invalidateGroupCache
 
   if (ffmpegPath) {
     ffmpeg.setFfmpegPath(ffmpegPath)
@@ -194,12 +212,18 @@ async function startWorker() {
   let credsSaveQueue = Promise.resolve()
   let isGracefulShutdown = false
   let pairingCodeRequested = false
+  let lastFrameAt = Date.now()
+  let consecutive401 = 0
+  let hasEverOpened = false
+  let stabilityTimer = null
   let gempaWatcherInterval = null
   let stopHotReloader = null
   let stopUpdateWatcher = null
   const backgroundIntervals = []
 
-  // ─── RECURSIVE PLUGIN LOADER ────────────────────────────────────────────────
+  /**
+   * Recursively mounts plugin modules under ./plugins and invalidates the command index.
+   */
   async function loadPlugins(dir = PLUGINS_DIR) {
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true })
@@ -231,7 +255,9 @@ async function startWorker() {
     }
   }
 
-  // ─── REAL-TIME BMKG EARTHQUAKE WATCHER ──────────────────────────────────────
+  /**
+   * Polls official BMKG earthquake feed and notifies subscribed chats on new events.
+   */
   async function startGempaWatcher() {
     if (gempaWatcherInterval) return
 
@@ -242,7 +268,9 @@ async function startWorker() {
         const subscribers = store.getGempaSubscribers()
         if (!subscribers || subscribers.length === 0) return
 
-        const res = await fetch('https://data.bmkg.go.id/DataMKG/TEWS/autogempa.json')
+        const res = await fetch('https://data.bmkg.go.id/DataMKG/TEWS/autogempa.json', {
+          signal: AbortSignal.timeout(10000)
+        })
         if (!res.ok) return
         const data = await res.json()
         const gempa = data?.Infogempa?.gempa
@@ -261,7 +289,7 @@ async function startWorker() {
         store.setLastGempaState('latest_earthquake_id', currentId)
 
         const shakemapUrl = `https://data.bmkg.go.id/DataMKG/TEWS/${gempa.Shakemap}`
-        const imgRes = await fetch(shakemapUrl)
+        const imgRes = await fetch(shakemapUrl, { signal: AbortSignal.timeout(10000) })
         const imageBuffer = imgRes.ok ? Buffer.from(await imgRes.arrayBuffer()) : null
 
         const caption =
@@ -296,14 +324,23 @@ async function startWorker() {
     checkGempa().catch(() => {})
   }
 
-  // Safely tear down an old/dead socket so duplicate sockets can never overlap.
+  /**
+   * Cleans up socket listeners, guards, timers, and transport to prevent overlapping instances.
+   */
   function teardownSocket(sock) {
+    if (stabilityTimer) {
+      clearTimeout(stabilityTimer)
+      stabilityTimer = null
+    }
     if (!sock) return
     try {
       sock.__pairingGuardCleanup?.()
     } catch {}
     try {
       sock.__offlineSyncCleanup?.()
+    } catch {}
+    try {
+      sock.__frameCleanup?.()
     } catch {}
     try {
       sock.ev.removeAllListeners()
@@ -313,7 +350,9 @@ async function startWorker() {
     } catch {}
   }
 
-  // Cleanly tear down socket, pending creds writes, timers, and SQLite WAL before exit.
+  /**
+   * Drains pending credential saves, stops watchers/timers, closes SQLite stores, and exits.
+   */
   async function gracefulShutdown(exitCode = 0) {
     if (isGracefulShutdown) return
     isGracefulShutdown = true
@@ -341,7 +380,7 @@ async function startWorker() {
       await credsSaveQueue
     } catch {}
 
-    // Give WhatsApp server ~1s to release the socket cleanly so respawn avoids 440 conflict.
+    // Allow server ~1s to release the session cleanly so immediate respawn avoids 440 conflict.
     await new Promise((r) => setTimeout(r, 1000))
 
     store.close()
@@ -352,7 +391,9 @@ async function startWorker() {
   process.on('SIGINT', () => gracefulShutdown(0))
   process.on('SIGTERM', () => gracefulShutdown(0))
 
-  // ─── SOCKET CORE POWERED BY HARDENED SQLITE STORE ───────────────────────────
+  /**
+   * Creates a configured WhatsApp socket and binds lifecycle, caching, and reconnect handlers.
+   */
   async function connectToWhatsApp(state, saveCreds, clearAuth, authMethod, phoneNumber, profileId = 'auto', autoToggleOnRetry = false) {
     if (isGracefulShutdown) return null
 
@@ -367,7 +408,7 @@ async function startWorker() {
       state.creds.companionProfile = activeProfile.id
     }
     if (activeProfile.id === 'smb_android' && !isSmbAndroidHookSupported()) {
-      logger.warn('SMB Android hook requires Node.js >= 22.15; falling back to standard Android companion header.')
+      logger.warn('SMB Android hook requires Node.js >= 20.6; falling back to standard Android companion header.')
     }
     logger.info(`Companion Profile ➜ ${activeProfile.label}`)
 
@@ -385,12 +426,11 @@ async function startWorker() {
       generateHighQualityLinkPreview: true,
       linkPreviewImageThumbnailWidth: 640,
       syncFullHistory: false,
-      // Allow INITIAL_BOOTSTRAP so Baileys receives initial LID<->PN mappings (prevents 500/Bad MAC session instability)
-      // while skipping FULL/RECENT bulk history downloads for fast startup.
+      // Sync INITIAL_BOOTSTRAP only so LID/PN mappings hydrate without heavy full-history pulls.
       shouldSyncHistoryMessage: ({ syncType }) =>
         syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
       shouldIgnoreJid: (jid) => jid === 'status@broadcast',
-      fireInitQueries: true,
+      fireInitQueries: false,
       keepAliveIntervalMs: 25000,
       connectTimeoutMs: 30000,
       defaultQueryTimeoutMs: 60000,
@@ -402,14 +442,33 @@ async function startWorker() {
       enableRecentMessageCache: true,
       msgRetryCounterCache: store.msgRetryCounterCache,
 
-      // Bind getMessage & cachedGroupMetadata to tuned SQLite store
       getMessage: async (key) => await store.loadMessage(key.remoteJid, key.id),
       cachedGroupMetadata: async (jid) => store.getGroupMetadata(jid)
     })
 
     activeSock = sock
+    lastFrameAt = Date.now()
 
-    // Fix upstream Baileys >100 offline_batch stall, un-acked <status> stanzas, and Android/9f318cd pairing code bugs
+    const onFrame = () => {
+      lastFrameAt = Date.now()
+    }
+    sock.ws?.on?.('frame', onFrame)
+    sock.__frameCleanup = () => {
+      try {
+        sock.ws?.off?.('frame', onFrame)
+      } catch {}
+    }
+
+    // Keep RAM and SQLite group caches coherent on real-time participant or subject updates.
+    sock.ev.on('groups.update', (updates) => {
+      for (const g of updates || []) {
+        if (g?.id) activeInvalidateGroupCache?.(g.id)
+      }
+    })
+    sock.ev.on('group-participants.update', ({ id }) => {
+      if (id) activeInvalidateGroupCache?.(id)
+    })
+
     sock.__offlineSyncCleanup = bindOfflineSyncGuard(sock).cleanup
     const pairingGuard = bindPairingCodeGuard(sock, { browser: activeProfile.browser, logger })
     let pairingFallbackTimer = null
@@ -421,14 +480,13 @@ async function startWorker() {
       pairingGuard.cleanup()
     }
 
-    // Serialize creds.update persistence so rapid pre-key/session mutations never race.
+    // Serialize credential writes so rapid pre-key/session updates never race on SQLite.
     sock.ev.on('creds.update', () => {
       credsSaveQueue = credsSaveQueue
         .then(() => saveCreds())
         .catch((err) => logger.warn(`Credential flush warning: ${err?.message || err}`))
     })
 
-    // Bind WhatsApp events (Contacts, LID, Messages, Groups, View-Once snapshots, Call Debug) to SQLite store
     store.bind(sock.ev)
     crmstore.bind(sock)
     getViewOnceExtractor(sock)
@@ -461,12 +519,17 @@ async function startWorker() {
         pairingIssuedThisSocket = false
         pairingCodeRequested = false
         if (connSeq === activeConnSeq && !isGracefulShutdown) {
-          logger.failed(`Failed to generate pairing code: ${err?.message || err}`)
+          const msg = err?.message || String(err)
+          logger.failed(`Failed to generate pairing code: ${msg}`)
+          if (/rate-overlimit/i.test(msg)) {
+            logger.warn('Pairing rate-overlimit detected. Stopping to avoid extended WhatsApp cooldown (wait 15-30m before retrying).')
+            await gracefulShutdown(1)
+          }
         }
       }
     }
 
-    // Fallback in case the socket completes handshake without emitting a qr frame first.
+    // Fallback trigger if handshake opens without emitting an initial qr event.
     if (!isAuthCredsComplete(state.creds) && authMethod === '1' && phoneNumber) {
       pairingFallbackTimer = setTimeout(() => {
         pairingFallbackTimer = null
@@ -497,7 +560,17 @@ async function startWorker() {
       }
 
       if (connection === 'open') {
-        reconnectAttempt = 0
+        hasEverOpened = true
+        lastFrameAt = Date.now()
+        if (stabilityTimer) clearTimeout(stabilityTimer)
+        stabilityTimer = setTimeout(() => {
+          stabilityTimer = null
+          if (connSeq === activeConnSeq && activeSock === sock) {
+            reconnectAttempt = 0
+            consecutive401 = 0
+          }
+        }, 30 * 1000)
+        stabilityTimer.unref?.()
         if (state.creds && !state.creds.companionProfile && activeProfile.id !== 'web') {
           state.creds.companionProfile = activeProfile.id
           credsSaveQueue = credsSaveQueue.then(() => saveCreds()).catch(() => {})
@@ -526,13 +599,67 @@ async function startWorker() {
       if (connection === 'close') {
         if (isGracefulShutdown) return
 
+        if (stabilityTimer) {
+          clearTimeout(stabilityTimer)
+          stabilityTimer = null
+        }
+
         const err = lastDisconnect?.error
         const statusCode = err?.output?.statusCode
         const reason = err?.message || 'Unknown'
         const streamDetail = err?.data?.tag || err?.data?.attrs?.reason || ''
         const isLoggedOut = statusCode === DisconnectReason.loggedOut
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired
+
+        const scheduleReconnectAfterClose = (delayMs, nextToggleAllowed = true) => {
+          if (reconnectTimer) return
+          reconnectTimer = setTimeout(async () => {
+            reconnectTimer = null
+            if (isGracefulShutdown) return
+            try {
+              await credsSaveQueue
+              const freshAuth = await store.getAuthState()
+              let nextProfileId = profileId
+              if (
+                nextToggleAllowed &&
+                autoToggleOnRetry &&
+                !isAuthCredsComplete(freshAuth.state.creds) &&
+                !isRestartRequired &&
+                (profileId === 'android' || profileId === 'smb_android')
+              ) {
+                nextProfileId = profileId === 'android' ? 'smb_android' : 'android'
+                logger.warn(`Pairing did not complete under ${profileId}. Switching companion profile to ${nextProfileId}...`)
+              }
+              await connectToWhatsApp(
+                freshAuth.state,
+                freshAuth.saveCreds,
+                freshAuth.clearAuth,
+                authMethod,
+                phoneNumber,
+                nextProfileId,
+                autoToggleOnRetry
+              )
+            } catch (reconnErr) {
+              logger.error('Reconnect Failure', reconnErr)
+            }
+          }, delayMs)
+        }
 
         if (isLoggedOut) {
+          consecutive401++
+          const hardLogoutDetail = /device_removed|logged_out|deleted/i.test(String(streamDetail || reason || ''))
+
+          // Verify transient 401 drops once on previously active sessions before purging credentials.
+          if (!hardLogoutDetail && hasEverOpened && consecutive401 < 2) {
+            logger.warn(
+              `Transient 401 detected (${streamDetail || reason}). Verifying session with 1 clean reconnect in 5s before purging credentials...`
+            )
+            teardownSocket(sock)
+            if (activeSock === sock) activeSock = null
+            scheduleReconnectAfterClose(5000, false)
+            return
+          }
+
           logger.failed('Session revoked or logged out from device.')
           logger.info('Purging SQLite session credentials...')
           try {
@@ -545,7 +672,7 @@ async function startWorker() {
           return
         }
 
-        // Prevent duplicate overlapping reconnect timers if multiple close events fire.
+        // Prevent duplicate reconnect timers when multiple close events fire sequentially.
         if (reconnectTimer) return
 
         teardownSocket(sock)
@@ -554,11 +681,13 @@ async function startWorker() {
           pairingCodeRequested = false
         }
 
-        const isRestartRequired = statusCode === DisconnectReason.restartRequired
         reconnectAttempt++
+        const isReplaced = statusCode === DisconnectReason.connectionReplaced
         const baseDelay = isRestartRequired
           ? 1200
-          : Math.min(2000 * Math.pow(1.8, Math.min(reconnectAttempt - 1, 5)), 30000)
+          : isReplaced
+            ? 15000
+            : Math.min(2000 * Math.pow(1.8, Math.min(reconnectAttempt - 1, 5)), 30000)
         const jitter = Math.floor(Math.random() * 600)
         const delayMs = Math.round(baseDelay + jitter)
 
@@ -570,39 +699,10 @@ async function startWorker() {
           logger.running(`Re-establishing socket in ${(delayMs / 1000).toFixed(1)}s (attempt #${reconnectAttempt})...`)
         }
 
-        reconnectTimer = setTimeout(async () => {
-          reconnectTimer = null
-          if (isGracefulShutdown) return
-          try {
-            await credsSaveQueue
-            const freshAuth = await store.getAuthState()
-            let nextProfileId = profileId
-            if (
-              autoToggleOnRetry &&
-              !isAuthCredsComplete(freshAuth.state.creds) &&
-              !isRestartRequired &&
-              (profileId === 'android' || profileId === 'smb_android')
-            ) {
-              nextProfileId = profileId === 'android' ? 'smb_android' : 'android'
-              logger.warn(`Pairing did not complete under ${profileId}. Switching companion profile to ${nextProfileId}...`)
-            }
-            await connectToWhatsApp(
-              freshAuth.state,
-              freshAuth.saveCreds,
-              freshAuth.clearAuth,
-              authMethod,
-              phoneNumber,
-              nextProfileId,
-              autoToggleOnRetry
-            )
-          } catch (reconnErr) {
-            logger.error('Reconnect Failure', reconnErr)
-          }
-        }, delayMs)
+        scheduleReconnectAfterClose(delayMs, true)
       }
     })
 
-    // Messages Event Listener — ZERO-QUEUE CONCURRENT DISPATCH
     sock.ev.on('messages.upsert', ({ messages, type }) => {
       if (connSeq !== activeConnSeq || !Array.isArray(messages) || messages.length === 0) return
 
@@ -618,7 +718,7 @@ async function startWorker() {
         return
       }
 
-      // Dispatch every message concurrently so slow commands (!saudio, !tt, !ig) never block fast ones (!ping, !menu).
+      // Dispatch incoming messages concurrently so heavy media commands never block fast text commands.
       for (let i = 0; i < messages.length; i++) {
         const m = messages[i]
         if (!m.message && !m.key?.isViewOnce) continue
@@ -631,14 +731,12 @@ async function startWorker() {
     return sock
   }
 
-  // ─── INITIALIZATION ─────────────────────────────────────────────────────────
   logger.banner()
 
   logger.process('Mounting system plugins from ./plugins/**...')
   await loadPlugins()
   logger.success(`Plugin subsystem loaded. Total: ${plugins.size} plugins active.\n`)
 
-  // Start automatic hot reloader for plugins, handler, config, utils, and core runtime
   stopHotReloader = startHotReloader({
     plugins,
     onPluginsMutated: () => {
@@ -653,6 +751,7 @@ async function startWorker() {
       activeHandleMessages = freshMod.handleMessages
       activeMarkSocketConnected = freshMod.markSocketConnected
       activeInvalidateCommandIndex = freshMod.invalidateCommandIndex
+      activeInvalidateGroupCache = freshMod.invalidateGroupCache
       if (typeof activeMarkSocketConnected === 'function') {
         activeMarkSocketConnected()
       }
@@ -670,25 +769,80 @@ async function startWorker() {
     requestCoreRestart: () => gracefulShutdown(HOT_RESTART_EXIT_CODE)
   })
 
-  // Complete base version check BEFORE prompting authentication method (Pairing Code / QR).
+  // Complete base version check before prompting interactive pairing/QR selection.
   const startupVersionCheck = await runStartupVersionCheck()
   if (startupVersionCheck?.restarting || isGracefulShutdown) {
     return
   }
 
-  // Periodically prune view-once cache, expired blacklists/mutes, old messages, and old processed IDs
   backgroundIntervals.push(
     setInterval(() => {
       pruneViewOnceCache()
       store.pruneExpiredAccessControls()
+      store.pruneRamCaches()
     }, 15 * 60 * 1000)
   )
   backgroundIntervals.push(
     setInterval(() => {
       store.pruneSessionKeys().catch(() => {})
       store.pruneProcessedMessages()
+      store.checkpointWal()
+      crmstore.pruneOldRecords(7)
     }, 60 * 60 * 1000)
   )
+
+  // Probe idle sockets periodically to recover half-open WebSockets that stop emitting frames.
+  const watchdogId = setInterval(async () => {
+    if (isGracefulShutdown || reconnectTimer || !activeSock?.user) return
+    const sock = activeSock
+    const wsClosed = sock.ws && sock.ws.isOpen === false
+    const idleMs = Date.now() - lastFrameAt
+
+    const triggerWatchdogReconnect = (delayMs, warnMsg) => {
+      if (isGracefulShutdown || reconnectTimer) return
+      logger.warn(warnMsg)
+      teardownSocket(sock)
+      if (activeSock === sock) activeSock = null
+      reconnectTimer = setTimeout(async () => {
+        reconnectTimer = null
+        if (isGracefulShutdown) return
+        try {
+          await credsSaveQueue
+          const freshAuth = await store.getAuthState()
+          await connectToWhatsApp(
+            freshAuth.state,
+            freshAuth.saveCreds,
+            freshAuth.clearAuth,
+            authMethod,
+            phoneNumber,
+            selectedProfile,
+            autoToggleOnRetry
+          )
+        } catch (err) {
+          logger.error('Watchdog Reconnect Failure', err)
+        }
+      }, delayMs)
+    }
+
+    if (wsClosed) {
+      triggerWatchdogReconnect(2000, 'Watchdog detected silently closed WebSocket. Reconnecting cleanly...')
+      return
+    }
+
+    if (idleMs > 5 * 60 * 1000) {
+      try {
+        await Promise.race([
+          sock.sendPresenceUpdate('available'),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('heartbeat timeout')), 10000))
+        ])
+        lastFrameAt = Date.now()
+      } catch {
+        triggerWatchdogReconnect(3000, 'Watchdog detected half-open/zombie socket (heartbeat timeout). Reconnecting...')
+      }
+    }
+  }, 60 * 1000)
+  watchdogId.unref?.()
+  backgroundIntervals.push(watchdogId)
 
   let auth = await store.getAuthState()
   if (isIncompletePairingCreds(auth.state.creds)) {

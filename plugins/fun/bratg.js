@@ -1,8 +1,15 @@
+/**
+ * @file plugins/fun/bratg.js
+ * Generates local pink Brat Girl text stickers rendered with Canvas and Sharp.
+ */
+
 import { createCanvas } from '@napi-rs/canvas'
 import sharp from 'sharp'
 import { createSticker } from '../../utils/sticker.js'
 
-// Word-wrap text into lines that fit within maxWidth at the active canvas font.
+/**
+ * Word-wraps text into lines that fit within `maxWidth` for the current canvas font.
+ */
 function wrapLines(ctx, text, maxWidth) {
   const words = text.trim().split(/\s+/)
   const lines = []
@@ -21,7 +28,9 @@ function wrapLines(ctx, text, maxWidth) {
   return lines
 }
 
-// Render a pink Brat Girl 512x512 sticker locally using @napi-rs/canvas + subtle blur.
+/**
+ * Renders a pink 512x512 Brat Girl PNG locally with adaptive sizing and soft blur.
+ */
 async function renderBratGirlImage(text) {
   const size = 512
   const padding = 36
@@ -75,7 +84,7 @@ async function renderBratGirlImage(text) {
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const cleanText = (text || '').trim()
 
-  // 1. GUARD — tampilkan panduan saat teks kosong.
+  // 1. Guard: display usage instructions on empty input.
   if (!cleanText) {
     return await m.reply(
       `*Stiker Brat Pink*\n\n` +
@@ -89,7 +98,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak teks yang melebihi batas karakter.
+  // 2. Validate: enforce 100-character limit.
   if (cleanText.length > 100) {
     return await m.reply(
       `*Teks Terlalu Panjang*\n\n` +
@@ -99,11 +108,11 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — render gambar lokal dan konversi ke stiker WebP.
+  // 3. Work: render PNG locally and convert to WebP sticker.
   const imageBuffer = await renderBratGirlImage(cleanText)
   const stickerBuffer = await createSticker(imageBuffer)
 
-  // 4. DELIVER — kirim stiker hasil konversi.
+  // 4. Deliver: send sticker reply.
   return await conn.sendMessage(m.chat, { sticker: stickerBuffer }, { quoted: m })
 }
 

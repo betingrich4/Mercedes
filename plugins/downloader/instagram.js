@@ -1,3 +1,8 @@
+/**
+ * @file plugins/downloader/instagram.js
+ * Downloads public Instagram posts, reels, stories, and carousels with HD media and MP3 extraction.
+ */
+
 import {
   safeFetch,
   convertBufferToMp3,
@@ -16,7 +21,9 @@ const EMBED_HEADERS = {
 }
 const VALID_MODES = ['mp3', 'mp4']
 
-// Decode common HTML entities in OpenGraph meta tag attributes.
+/**
+ * Decodes common HTML entities in OpenGraph meta attributes.
+ */
 function decodeHtmlEntities(str) {
   return String(str || '')
     .replace(/&amp;/g, '&')
@@ -28,14 +35,18 @@ function decodeHtmlEntities(str) {
     .replace(/&#x2F;/g, '/')
 }
 
-// Trim long source captions cleanly to avoid flooding WhatsApp chat bubbles.
+/**
+ * Truncates long captions cleanly to keep WhatsApp messages readable.
+ */
 function trimCaption(raw, maxLen = 800) {
   const clean = String(raw || '').trim()
   if (!clean) return ''
   return clean.length > maxLen ? `${clean.slice(0, maxLen).trimEnd()}...` : clean
 }
 
-// Extract a meta tag content value by property or name attribute.
+/**
+ * Extracts a meta tag content value by property or name attribute.
+ */
 function extractMeta(html, key) {
   const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const patterns = [
@@ -49,7 +60,9 @@ function extractMeta(html, key) {
   return ''
 }
 
-// Sanitize author name into a clean MP3 filename stem.
+/**
+ * Sanitizes author names into safe MP3 filename stems.
+ */
 function sanitizeFileName(raw, fallback = 'instagram_audio') {
   const cleaned = String(raw || '')
     .replace(/[<>:"/\\|?*\x00-\x1F@]/g, '')
@@ -59,14 +72,18 @@ function sanitizeFileName(raw, fallback = 'instagram_audio') {
   return cleaned || fallback
 }
 
-// Resolve an absolute media URL from a mirror origin and relative or absolute path.
+/**
+ * Resolves a relative or absolute mirror asset URL against a base origin.
+ */
 function resolveMirrorUrl(origin, value) {
   if (!value) return null
   if (/^https?:\/\//i.test(value)) return value
   return `${origin}${value.startsWith('/') ? '' : '/'}${value}`
 }
 
-// Download a media URL and return its buffer plus detected media kind (video or image).
+/**
+ * Downloads a media URL and identifies whether the payload is video or image.
+ */
 async function downloadResolvedMedia(mediaUrl) {
   const res = await safeFetch(mediaUrl, {
     headers: EMBED_HEADERS,
@@ -90,7 +107,9 @@ async function downloadResolvedMedia(mediaUrl) {
   return { type: isVideo ? 'video' : 'image', buffer }
 }
 
-// Probe carousel slides (/videos/<code>/i or /images/<code>/i) when InstaFix serves a /grid/ collage.
+/**
+ * Probes indexed carousel slide routes when InstaFix serves a grid collage image.
+ */
 async function fetchCarouselSlides(origin, shortcode) {
   const items = []
   for (let i = 1; i <= 10; i++) {
@@ -109,7 +128,9 @@ async function fetchCarouselSlides(origin, shortcode) {
   return items
 }
 
-// Fetch Instagram post/reel/carousel media via open-source InstaFix OpenGraph mirrors (no captcha).
+/**
+ * Fetches Instagram media metadata and buffers from OpenGraph mirror endpoints.
+ */
 async function fetchInstagramMedia(igPath) {
   const shortcodeMatch = igPath.match(/^(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i)
   const shortcode = shortcodeMatch ? shortcodeMatch[1] : null
@@ -176,7 +197,7 @@ async function fetchInstagramMedia(igPath) {
 }
 
 const handler = async (m, { conn, args, text, command, usedPrefix }) => {
-  // 1. GUARD — tampilkan panduan lengkap bila input kosong.
+  // 1. Guard: show usage guide when arguments are empty.
   if (!text || !text.trim()) {
     return await m.reply(
       `*Pengunduh Instagram*\n\n` +
@@ -194,7 +215,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — periksa keabsahan tautan Instagram dan mode opsional.
+  // 2. Validate: verify Instagram URL format and optional mp3/mp4 mode.
   const match = text.trim().match(IG_URL_REGEX)
   const rawUrl = match ? match[0] : ''
   const nonUrlTokens = args.filter((token) => !IG_URL_REGEX.test(token))
@@ -230,7 +251,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   const wantAudio = explicitMode !== 'mp4'
   const igPath = match[1].replace(/\/+$/, '')
 
-  // 3. WORK — ambil seluruh media HD dari mirror InstaFix.
+  // 3. Work: fetch HD visual media items and prepare summary caption.
   const { author, caption, media } = await fetchInstagramMedia(igPath)
 
   const videoCount = media.filter((item) => item.type === 'video').length
@@ -259,7 +280,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   const captionText = `*Instagram*\n\n${infoLines.join('\n')}${cleanCaption ? `\n\n${cleanCaption}` : ''}`
   const audioStem = sanitizeFileName(author, 'instagram_audio')
 
-  // 4. DELIVER — kirim media HD dan langsung ekstrak + kirim audio MP3 jika ada trek suara.
+  // 4. Deliver: send HD media items and extract MP3 audio for videos with audio streams.
   let lastSend = null
   let audioSentCount = 0
 

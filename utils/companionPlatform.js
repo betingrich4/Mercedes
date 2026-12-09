@@ -1,3 +1,8 @@
+/**
+ * @file utils/companionPlatform.js
+ * Companion profile detection, SMB_ANDROID ESM load hook, and hint persistence.
+ */
+
 import fs from 'node:fs'
 import module from 'node:module'
 import path from 'node:path'
@@ -38,60 +43,106 @@ let hookInstalled = false
 let hookActive = false
 
 /**
- * Installs a lightweight, in-memory Node ESM load hook before importing `@rexxhayanasi/elaina-baileys`
- * so `validate-connection.js` can emit `UserAgent.Platform.SMB_ANDROID` + `webInfo` when
- * `config.companionPlatform === 'smb_android'` (required for WhatsApp Business accounts to
- * accept Android-phone-class linking and receive View-Once media per Baileys #2782), without
- * modifying any files inside `node_modules`.
- *
- * NOTE: Keep imports in this file strictly limited to Node built-ins so importing it
- * prior to `@rexxhayanasi/elaina-baileys` never triggers premature evaluation of Baileys.
+ * Returns true if the loaded URL points to Baileys validate-connection module.
+ */
+export function isValidateConnectionUrl(url) {
+  return Boolean(
+    url &&
+    (url.endsWith('/src/protocol/validate-connection.js') || url.endsWith('/src/Utils/validate-connection.js'))
+  )
+}
+
+/**
+ * Patches validate-connection source in memory so smb_android emits SMB_ANDROID with webInfo.
+ */
+export function patchValidateConnectionSource(source) {
+  if (typeof source !== 'string' || !source) return null
+
+  const variants = [
+    {
+      platformPattern:
+        /platform:\s*isAndroidBrowser\(config\.browser\)\s*\?\s*proto\.ClientPayload\.UserAgent\.Platform\.ANDROID\s*:\s*proto\.ClientPayload\.UserAgent\.Platform\.WEB\s*,/,
+      webInfoPattern:
+        /if\s*\(\s*!isAndroidBrowser\(config\.browser\)\s*\)\s*\{/,
+      platformReplacement:
+        "platform: config.companionPlatform === 'smb_android' ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID : isAndroidBrowser(config.browser) ? proto.ClientPayload.UserAgent.Platform.ANDROID : proto.ClientPayload.UserAgent.Platform.WEB,",
+      webInfoReplacement:
+        "if (config.companionPlatform === 'smb_android' || !isAndroidBrowser(config.browser)) {"
+    },
+    {
+      platformPattern:
+        /platform:\s*config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\?\s*proto\.ClientPayload\.UserAgent\.Platform\.ANDROID\s*:\s*proto\.ClientPayload\.UserAgent\.Platform\.WEB\s*,/,
+      webInfoPattern:
+        /if\s*\(\s*!config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\)\s*\{/,
+      platformReplacement:
+        "platform: config.companionPlatform === 'smb_android' ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID : config.browser[1].toLocaleLowerCase().includes('android') ? proto.ClientPayload.UserAgent.Platform.ANDROID : proto.ClientPayload.UserAgent.Platform.WEB,",
+      webInfoReplacement:
+        "if (config.companionPlatform === 'smb_android' || !config.browser[1].toLocaleLowerCase().includes('android')) {"
+    }
+  ]
+
+  for (const v of variants) {
+    if (v.platformPattern.test(source) && v.webInfoPattern.test(source)) {
+      return source
+        .replace(v.platformPattern, v.platformReplacement)
+        .replace(v.webInfoPattern, v.webInfoReplacement)
+    }
+  }
+  return null
+}
+
+const SMB_HOOK_LOADER_SOURCE =
+  "import fs from 'node:fs'\n" +
+  isValidateConnectionUrl.toString() + '\n' +
+  patchValidateConnectionSource.toString() + '\n' +
+  'export function load(url, context, nextLoad) {\n' +
+  '  if (isValidateConnectionUrl(url)) {\n' +
+  '    try {\n' +
+  "      const patched = patchValidateConnectionSource(fs.readFileSync(new URL(url), 'utf8'))\n" +
+  "      if (patched) return { format: 'module', source: patched, shortCircuit: true }\n" +
+  '    } catch {}\n' +
+  '  }\n' +
+  '  return nextLoad(url, context)\n' +
+  '}\n'
+
+/**
+ * Installs an in-memory ESM load hook before Baileys imports for SMB_ANDROID linking.
  */
 export function installCompanionPlatformHook() {
   if (hookInstalled) return hookActive
   hookInstalled = true
 
-  if (typeof module.registerHooks !== 'function') {
-    return false
-  }
-
   try {
-    module.registerHooks({
-      load(url, context, nextLoad) {
-        if (url.endsWith('/src/Utils/validate-connection.js')) {
-          try {
-            let source = fs.readFileSync(new URL(url), 'utf8')
-            const platformPattern =
-              /platform:\s*config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\?\s*proto\.ClientPayload\.UserAgent\.Platform\.ANDROID\s*:\s*proto\.ClientPayload\.UserAgent\.Platform\.WEB\s*,/
-            const webInfoPattern =
-              /if\s*\(\s*!config\.browser\[1\]\.toLocaleLowerCase\(\)\.includes\(['"]android['"]\)\s*\)\s*\{/
-
-            if (platformPattern.test(source) && webInfoPattern.test(source)) {
-              source = source
-                .replace(
-                  platformPattern,
-                  "platform: config.companionPlatform === 'smb_android' ? proto.ClientPayload.UserAgent.Platform.SMB_ANDROID : config.browser[1].toLocaleLowerCase().includes('android') ? proto.ClientPayload.UserAgent.Platform.ANDROID : proto.ClientPayload.UserAgent.Platform.WEB,"
-                )
-                .replace(
-                  webInfoPattern,
-                  "if (config.companionPlatform === 'smb_android' || !config.browser[1].toLocaleLowerCase().includes('android')) {"
-                )
-              return { format: 'module', source, shortCircuit: true }
-            }
-          } catch {}
+    if (typeof module.registerHooks === 'function') {
+      module.registerHooks({
+        load(url, context, nextLoad) {
+          if (isValidateConnectionUrl(url)) {
+            try {
+              const patched = patchValidateConnectionSource(fs.readFileSync(new URL(url), 'utf8'))
+              if (patched) return { format: 'module', source: patched, shortCircuit: true }
+            } catch {}
+          }
+          return nextLoad(url, context)
         }
-        return nextLoad(url, context)
-      }
-    })
-    hookActive = true
-    return true
+      })
+      hookActive = true
+      return true
+    }
+
+    if (typeof module.register === 'function') {
+      module.register('data:text/javascript,' + encodeURIComponent(SMB_HOOK_LOADER_SOURCE))
+      hookActive = true
+      return true
+    }
+
+    return false
   } catch {
     return false
   }
 }
 
 export function isSmbAndroidHookSupported() {
-  return hookActive || typeof module.registerHooks === 'function'
+  return hookActive || typeof module.registerHooks === 'function' || typeof module.register === 'function'
 }
 
 export function normalizeDeviceProfile(raw) {
@@ -147,9 +198,7 @@ function extractMetaContent(html, attrName, attrVal) {
 }
 
 /**
- * Automatically detects whether a target WhatsApp phone number runs WhatsApp Business
- * or standard WhatsApp Messenger BEFORE pairing via `wa.me` OpenGraph metadata and
- * cached `companion-hint.json` history, with fast fail-safe timeout.
+ * Detects Regular vs Business account type via wa.me metadata and local companion hints.
  */
 export async function detectAccountProfile({
   phoneNumber = '',
@@ -195,13 +244,13 @@ export async function detectAccountProfile({
         }
       }
     } catch {
-      // Network/timeout fallback handled cleanly below.
+      // Fall back to local companion hint on network or timeout failure.
     } finally {
       clearTimeout(timer)
     }
   }
 
-  // Fallback to previous primary phone platform hint if matching phone or QR mode.
+  // Reuse cached platform hint when phone number matches or during QR setup.
   if (hint?.platform) {
     const hintPhone = String(hint.phoneNumber || '').replace(/[^0-9]/g, '')
     if (!digits || !hintPhone || digits === hintPhone) {
@@ -223,6 +272,9 @@ export async function detectAccountProfile({
   }
 }
 
+/**
+ * Resolves the effective companion profile configuration for a socket connection.
+ */
 export function getCompanionProfileConfig(profileId, creds = null, rootDir = process.cwd()) {
   const normalized = normalizeDeviceProfile(profileId)
   if (normalized === 'auto') {
@@ -239,6 +291,9 @@ export function getCompanionProfileConfig(profileId, creds = null, rootDir = pro
   return PROFILE_CONFIGS[normalized] || PROFILE_CONFIGS.web
 }
 
+/**
+ * Describes the active companion profile stored on socket credentials or config.
+ */
 export function describeActiveSessionProfile(sock, creds = null) {
   const saved = creds?.companionProfile || sock?.authState?.creds?.companionProfile
   if (saved && PROFILE_CONFIGS[saved]) {

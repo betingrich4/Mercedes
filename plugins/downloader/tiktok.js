@@ -1,3 +1,8 @@
+/**
+ * @file plugins/downloader/tiktok.js
+ * Downloads TikTok HD videos and photo slideshows with automatic MP3 audio delivery.
+ */
+
 import {
   fetchBuffer,
   safeFetch,
@@ -10,7 +15,9 @@ const TIKTOK_URL_REGEX = /https?:\/\/(?:www\.|m\.|vm\.|vt\.)?tiktok\.com\/[^\s]+
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
 const VALID_MODES = ['mp3', 'mp4']
 
-// Sanitize a string into a clean filename stem.
+/**
+ * Sanitizes text into a safe filename stem for downloaded audio.
+ */
 function sanitizeFileName(raw, fallback = 'tiktok_audio') {
   const cleaned = String(raw || '')
     .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
@@ -20,21 +27,27 @@ function sanitizeFileName(raw, fallback = 'tiktok_audio') {
   return cleaned || fallback
 }
 
-// Trim long source captions cleanly to avoid flooding WhatsApp chat bubbles.
+/**
+ * Truncates long source captions cleanly to keep WhatsApp messages readable.
+ */
 function trimCaption(raw, maxLen = 800) {
   const clean = String(raw || '').trim()
   if (!clean) return ''
   return clean.length > maxLen ? `${clean.slice(0, maxLen).trimEnd()}...` : clean
 }
 
-// Detect whether a buffer is already valid MP3 (ID3 tag or MPEG audio frame sync).
+/**
+ * Returns true if the buffer starts with an ID3 header or MPEG audio sync frame.
+ */
 function isMp3Buffer(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false
   if (buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33) return true
   return buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0
 }
 
-// Resolve TikTok HD video/slideshow and audio URLs via TikWM (HD priority) with SSSTik fallback.
+/**
+ * Resolves TikTok HD media and audio URLs via TikWM with SSSTik fallback.
+ */
 async function resolveTikTokMedia(url) {
   let videoUrl = null
   let images = []
@@ -43,7 +56,6 @@ async function resolveTikTokMedia(url) {
   let author = ''
   let musicTitle = ''
 
-  // Primary source: TikWM API with hd=1 (returns 1080p hdplay, slideshow images, and original audio).
   const tikRes = await safeFetch(
     `https://www.tikwm.com/api/?url=${encodeURIComponent(url)}&hd=1`,
     { headers: { 'User-Agent': BROWSER_UA }, signal: AbortSignal.timeout(15000) }
@@ -66,7 +78,7 @@ async function resolveTikTokMedia(url) {
     }
   }
 
-  // Fallback source: SSSTik scraper when TikWM returns no downloadable visual media.
+  // Fallback to SSSTik scraper when TikWM yields no visual media.
   if (!videoUrl && images.length === 0) {
     const pageRes = await safeFetch('https://ssstik.io/id', {
       headers: { 'User-Agent': BROWSER_UA },
@@ -127,7 +139,7 @@ async function resolveTikTokMedia(url) {
 }
 
 const handler = async (m, { conn, args, text, command, usedPrefix }) => {
-  // 1. GUARD — tampilkan panduan lengkap bila input kosong.
+  // 1. Guard: show usage guide when arguments are empty.
   if (!text || !text.trim()) {
     return await m.reply(
       `*Pengunduh TikTok*\n\n` +
@@ -145,7 +157,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
     )
   }
 
-  // 2. VALIDATE — periksa keabsahan tautan TikTok dan mode opsional.
+  // 2. Validate: verify TikTok URL format and optional mp3/mp4 mode.
   const urlMatch = text.match(TIKTOK_URL_REGEX)
   const url = urlMatch ? urlMatch[0] : ''
   const nonUrlTokens = args.filter((token) => !TIKTOK_URL_REGEX.test(token))
@@ -177,7 +189,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
 
   const explicitMode = nonUrlTokens.length === 1 ? nonUrlTokens[0].toLowerCase() : 'both'
 
-  // 3. WORK — ambil media HD dan siapkan audio MP3 secara paralel.
+  // 3. Work: resolve media URLs and start parallel audio download/conversion.
   const { videoUrl, images, audioUrl, title, author, musicTitle } = await resolveTikTokMedia(url)
 
   const wantVisual = explicitMode !== 'mp3'
@@ -207,7 +219,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   let videoHasAudio = false
   let lastSend = null
 
-  // 4. DELIVER — kirim media HD terlebih dahulu, lalu langsung kirim audio MP3 jika tersedia.
+  // 4. Deliver: send HD visuals first and follow with MP3 audio when available.
   if (wantVisual) {
     if (images.length > 0) {
       const imageBuffers = await Promise.all(images.map((imgUrl) => fetchBuffer(imgUrl, fetchOpts)))

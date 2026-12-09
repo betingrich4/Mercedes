@@ -1,3 +1,8 @@
+/**
+ * @file utils/calldebug.js
+ * Linked-device CB:call interceptor, binary endpoint decoder, and post-call reporter.
+ */
+
 import fs from 'node:fs'
 import { jidNormalizedUser, areJidsSameUser } from '@rexxhayanasi/elaina-baileys'
 import store from './store.js'
@@ -95,13 +100,15 @@ const ENDPOINT_TAGS = new Set([
   'ice'
 ])
 
-// WeakSet prevents duplicate CB:call bindings on the same socket instance.
+// Prevent duplicate CB:call listener registration on the same socket instance.
 const boundSockets = new WeakSet()
 const activeSessions = new Map()
 const dispatchedCalls = new Map()
 const geoCache = new Map()
 
-// ─── CONFIG PERSISTENCE ───────────────────────────────────────────────────────
+/**
+ * Returns true if call debugging is enabled in config.json.
+ */
 export function isCallDebugEnabled() {
   return Boolean(getConfig().callDebug)
 }
@@ -121,7 +128,6 @@ export function resolveSelfChatJid(sock) {
   return null
 }
 
-// ─── IP PARSING, CLASSIFICATION & GEOLOCATION ─────────────────────────────────
 function isValidIpv4(ip) {
   const parts = String(ip || '').split('.')
   if (parts.length !== 4) return false
@@ -168,7 +174,7 @@ export function classifyIp(ip) {
     return 'private'
   }
 
-  // Known Meta / Facebook / WhatsApp relay ASN prefixes.
+  // Known Meta, Facebook, and WhatsApp relay ASN IPv4 prefixes.
   if (
     (a === 57 && b === 144) ||
     (a === 157 && b === 240) ||
@@ -197,6 +203,9 @@ function formatIpv6Bytes(buf, offset) {
   return groups.join(':').replace(/(^|:)0(:0)*(:|$)/, '::')
 }
 
+/**
+ * Decodes binary IPv4 or IPv6 relay endpoint buffers from call signaling tags.
+ */
 export function decodeBinaryEndpoint(rawBytes, sourceTag = 'te') {
   const buf = Buffer.isBuffer(rawBytes)
     ? rawBytes
@@ -205,7 +214,7 @@ export function decodeBinaryEndpoint(rawBytes, sourceTag = 'te') {
       : null
   if (!buf || buf.length < 6) return null
 
-  // Standard WhatsApp <te> / <te2> IPv4 endpoint: 4 bytes IPv4 + 2 bytes big-endian port (6 bytes, or +1..2 flag bytes).
+  // IPv4 endpoint payload: 4 address bytes + 2 port bytes (+ optional 1-2 flag bytes).
   if (buf.length === 6 || buf.length === 7 || buf.length === 8) {
     const ip = `${buf[0]}.${buf[1]}.${buf[2]}.${buf[3]}`
     const port = buf.readUInt16BE(4)
@@ -219,7 +228,6 @@ export function decodeBinaryEndpoint(rawBytes, sourceTag = 'te') {
         byteLen: buf.length
       }
     }
-    // Check 1-byte prefixed format when length is 7/8.
     if (buf.length >= 7) {
       const ipShift = `${buf[1]}.${buf[2]}.${buf[3]}.${buf[4]}`
       const portShift = buf.readUInt16BE(5)
@@ -236,7 +244,7 @@ export function decodeBinaryEndpoint(rawBytes, sourceTag = 'te') {
     }
   }
 
-  // IPv6 endpoint: 16 bytes IPv6 + 2 bytes big-endian port (18 bytes, or +1..2 flag bytes).
+  // IPv6 endpoint payload: 16 address bytes + 2 port bytes (+ optional 1-2 flag bytes).
   if (buf.length >= 18 && buf.length <= 20) {
     const ip = formatIpv6Bytes(buf, 0)
     const port = buf.readUInt16BE(16)
@@ -260,7 +268,6 @@ export function extractEndpointsFromNode(node, found = []) {
   const tag = String(node.tag || '').toLowerCase()
   const attrs = node.attrs || {}
 
-  // 1. Inspect string IP attributes on any node.
   for (const [key, val] of Object.entries(attrs)) {
     const lowerKey = key.toLowerCase()
     if (!IP_ATTR_KEYS.has(lowerKey) || typeof val !== 'string') continue
@@ -287,7 +294,6 @@ export function extractEndpointsFromNode(node, found = []) {
     }
   }
 
-  // 2. Inspect binary endpoint content inside <te>, <te2>, <relay>, <rte>, <transport>, etc.
   if (ENDPOINT_TAGS.has(tag) && (Buffer.isBuffer(node.content) || node.content instanceof Uint8Array)) {
     const decoded = decodeBinaryEndpoint(node.content, tag)
     if (decoded) {
@@ -349,7 +355,9 @@ async function lookupIpGeo(ip) {
   return geo
 }
 
-// ─── BINARY NODE SERIALIZER FOR RAW FORENSICS ─────────────────────────────────
+/**
+ * Recursively serializes a Baileys binary stanza node into JSON-safe plain objects.
+ */
 export function serializeBinaryNode(node, depth = 0) {
   if (node == null || depth > 12) return null
   if (Buffer.isBuffer(node) || node instanceof Uint8Array) {
@@ -377,7 +385,6 @@ export function serializeBinaryNode(node, depth = 0) {
   return out
 }
 
-// ─── STANZA METADATA EXTRACTION & SESSION ACCUMULATOR ─────────────────────────
 function walkChildren(node, visitor) {
   if (!node || typeof node !== 'object') return
   visitor(node)
@@ -470,7 +477,7 @@ function harvestCallNode(session, node, sock = null) {
   const stanzaTs = rootAttrs.t ? Number(rootAttrs.t) * 1000 : now
   const fromSelf = isJidSelf(sock, rootAttrs.from || childAttrs.from)
 
-  // Preserve terminal status/reason once a terminal stanza has arrived so trailing <accept> does not clobber it.
+  // Keep terminal status intact so trailing accept frames do not overwrite it.
   if (isTerminal || !session.terminalSeenAt) {
     session.status = status
   }
@@ -504,7 +511,7 @@ function harvestCallNode(session, node, sock = null) {
     if (childAttrs['group-jid']) session.groupJid = childAttrs['group-jid']
   }
 
-  // Platform, client version & device metadata (strictly separate peer vs own device).
+  // Separate peer and own-device metadata strictly.
   const rawPlatform =
     childAttrs.platform ||
     childAttrs.caller_platform ||
@@ -529,7 +536,6 @@ function harvestCallNode(session, node, sock = null) {
     }
   }
 
-  // Relay latency metrics.
   if (status === 'relaylatency') {
     const rawLat = childAttrs.latency || childAttrs.latency_ms || childAttrs['latency-ms']
     const latNum = Number(rawLat)
@@ -538,7 +544,6 @@ function harvestCallNode(session, node, sock = null) {
     }
   }
 
-  // Lifecycle timing & terminate metadata.
   if (status === 'offer' && !session.offeredAt) {
     session.offeredAt = stanzaTs
   } else if (status === 'accept' && !session.acceptedAt) {
@@ -546,20 +551,19 @@ function harvestCallNode(session, node, sock = null) {
   } else if (isTerminal) {
     session.endedAt = stanzaTs
     const nextReason = childAttrs.reason || status
-    // Prefer a specific terminate reason over generic 'reject'/'terminate'.
+    // Prefer specific terminate reasons over generic reject or terminate tags.
     if (!session.reason || status === 'terminate' || status === 'timeout') {
       session.reason = nextReason
     }
     if (childAttrs.duration !== undefined) {
       const rawDur = Number(childAttrs.duration)
       if (Number.isFinite(rawDur) && rawDur >= 0) {
-        // WhatsApp terminate duration is commonly in milliseconds when large, or seconds.
+        // Large duration values are reported in milliseconds rather than seconds.
         session.terminateDurationSec = rawDur > 36000 ? Math.round(rawDur / 1000) : Math.round(rawDur)
       }
     }
   }
 
-  // Deep-scan all nested child nodes for codecs, network medium, encryption, capabilities & endpoints.
   walkChildren(infoChild, (sub) => {
     const t = String(sub.tag || '').toLowerCase()
     const a = sub.attrs || {}
@@ -593,7 +597,7 @@ function harvestCallNode(session, node, sock = null) {
     }
   })
 
-  // Extract transport endpoints & IP candidates (separate peer vs own device).
+  // Partition extracted transport endpoints between peer and own device.
   const eps = extractEndpointsFromNode(node)
   const targetMap = fromSelf ? session.ownEndpoints : session.endpoints
   for (const ep of eps) {
@@ -640,7 +644,6 @@ function formatCompactTimeline(timeline) {
     .join(' -> ')
 }
 
-// ─── FORMATTING HELPERS (INDONESIAN STANDARD) ─────────────────────────────────
 function formatDurationId(totalSec) {
   const sec = Math.max(0, Math.round(Number(totalSec) || 0))
   if (sec <= 0) return '0 detik'
@@ -726,7 +729,6 @@ function resolveCallerIdentity(session) {
 async function buildCallDebugReport(session, logRowId = null) {
   const identity = resolveCallerIdentity(session)
 
-  // Compute call & ring durations.
   let ringSec = 0
   let talkSec = 0
   if (session.offeredAt && session.acceptedAt && session.acceptedAt >= session.offeredAt) {
@@ -741,7 +743,6 @@ async function buildCallDebugReport(session, logRowId = null) {
     talkSec = Math.round((session.endedAt - session.acceptedAt) / 1000)
   }
 
-  // Classify & geolocate extracted transport endpoints (peer first, then relays).
   const allPeerEndpoints = [...session.endpoints.values()]
   const allOwnEndpoints = [...session.ownEndpoints.values()]
   const publicPeers = []
@@ -782,7 +783,6 @@ async function buildCallDebugReport(session, logRowId = null) {
   lines.push(logRowId ? `*Call Debug (#${logRowId})*` : `*Call Debug*`)
   lines.push('')
 
-  // 1. Identity block
   lines.push('*Identitas:*')
   if (identity.name) lines.push(`- Kontak : ${identity.name}`)
   if (identity.phone) lines.push(`- Nomor : \`${identity.phone}\``)
@@ -808,7 +808,6 @@ async function buildCallDebugReport(session, logRowId = null) {
     lines.push(`- Perangkat Sendiri : \`${ownPlat}\`${ownVer}`)
   }
 
-  // 2. Call summary block
   const callType = `${session.isVideo ? 'Video' : 'Suara'} (${session.isGroup ? 'Grup' : 'Pribadi'})`
   const reasonLabel = friendlyReason(session.reason, session.status)
   const rawReasonSuffix = session.reason && session.reason !== reasonLabel ? ` (\`${session.reason}\`)` : ''
@@ -824,7 +823,6 @@ async function buildCallDebugReport(session, logRowId = null) {
   }
   lines.push(`- Waktu : \`${formatDateTimeId(session.endedAt || session.updatedAt)}\``)
 
-  // 3. Signaling & codec diagnostics
   lines.push('')
   lines.push('*Jaringan & Signaling:*')
   if (session.networkMedium !== null) {
@@ -850,7 +848,6 @@ async function buildCallDebugReport(session, logRowId = null) {
   const flow = formatCompactTimeline(session.timeline)
   lines.push(`- Alur Stanza : ${flow || `\`${session.status}\``} (\`${session.stanzas.length}\` paket)`)
 
-  // 4. Endpoints & IP Geolocation block
   lines.push('')
   lines.push('*Endpoint & Geolocation:*')
 
@@ -925,7 +922,7 @@ async function finalizeAndDispatch(sock, session) {
   activeSessions.delete(session.callId)
 
   try {
-    // Save preliminary row first to obtain stable sequential #id.
+    // Persist preliminary row first so sequential #id is resolved before sending the report.
     const initialIdentity = resolveCallerIdentity(session)
     const rawPayload = {
       callId: session.callId,
@@ -1023,7 +1020,9 @@ function scheduleSessionFinalize(sock, session) {
   session.finalizeTimer.unref?.()
 }
 
-// ─── SOCKET BINDING (RAW CB:call INTERCEPTOR) ─────────────────────────────────
+/**
+ * Binds raw CB:call WebSocket listeners once per socket for post-call forensic reporting.
+ */
 export function bindCallDebugger(sock) {
   if (!sock?.ws || boundSockets.has(sock)) return
   boundSockets.add(sock)
@@ -1031,7 +1030,7 @@ export function bindCallDebugger(sock) {
   sock.ws.on('CB:call', (node) => {
     try {
       if (!isCallDebugEnabled()) return
-      // Skip stale offline call replays delivered during reconnect catch-up.
+      // Skip offline catch-up call replays delivered during reconnect sync.
       if (node?.attrs?.offline !== undefined) return
 
       const children = Array.isArray(node?.content) ? node.content : []
@@ -1041,7 +1040,7 @@ export function bindCallDebugger(sock) {
 
       pruneStaleSessions()
 
-      // Hard guarantee: send at most ONE Call Debug report per callId.
+      // Ensure at most one report is dispatched per callId.
       if (dispatchedCalls.has(callId)) return
 
       let session = activeSessions.get(callId)
@@ -1053,7 +1052,7 @@ export function bindCallDebugger(sock) {
       const result = harvestCallNode(session, node, sock)
       if (!result) return
 
-      // Trigger or extend the post-call quiet settle timer once a true terminal stanza arrives.
+      // Schedule finalization once a terminal stanza arrives, extending the settle debounce on updates.
       if (result.isTerminal || session.terminalSeenAt) {
         scheduleSessionFinalize(sock, session)
       }

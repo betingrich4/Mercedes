@@ -1,3 +1,8 @@
+/**
+ * @file plugins/owner/update.js
+ * Owner command for checking updates, recode-safe upgrades, file locks, backups, and rollbacks.
+ */
+
 import {
   applyUpdate,
   checkForUpdates,
@@ -34,7 +39,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
   const sub = (args[0] || 'check').toLowerCase()
   const cfg = getUpdateConfig()
 
-  // 1. CHECK / DEFAULT — cek versi lokal vs GitHub + deteksi berkas recode.
+  // Subcommand: check local vs upstream version and detect modified files.
   if (sub === 'check' || sub === 'cek' || sub === 'status') {
     const modeArg = (args[1] || '').toLowerCase()
     if (modeArg && !VALID_MODES.includes(modeArg)) {
@@ -123,7 +128,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     return await m.reply(lines.join('\n'))
   }
 
-  // 2. APPLY — terapkan pembaruan secara aman dengan backup & validasi sintaks.
+  // Subcommand: apply upstream update with backup snapshots and syntax verification.
   if (sub === 'apply' || sub === 'install' || sub === 'terapkan') {
     const modeArg = (args[1] || '').toLowerCase()
     if (modeArg && !VALID_MODES.includes(modeArg)) {
@@ -193,7 +198,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     return
   }
 
-  // 3. MODE — ubah strategi pembaruan default di config.json.
+  // Subcommand: set default recode-protection update mode in config.json.
   if (sub === 'mode') {
     const nextMode = (args[1] || '').toLowerCase()
     if (!nextMode) {
@@ -226,7 +231,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     )
   }
 
-  // 4. AUTO — aktifkan / nonaktifkan auto-apply otomatis saat update baru terdeteksi.
+  // Subcommand: toggle automatic update application upon detection.
   if (sub === 'auto' || sub === 'autoapply') {
     const toggle = (args[1] || '').toLowerCase()
     if (!toggle) {
@@ -259,7 +264,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     )
   }
 
-  // 5. IGNORE — kelola daftar berkas terkunci yang tidak pernah disentuh updater.
+  // Subcommand: manage locked file paths excluded from updater writes.
   if (sub === 'ignore' || sub === 'lock') {
     const action = (args[1] || 'list').toLowerCase()
     const currentList = Array.isArray(cfg.ignoreFiles) ? [...cfg.ignoreFiles] : []
@@ -340,7 +345,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     )
   }
 
-  // 6. BACKUPS — tampilkan snapshot backup yang tersedia.
+  // Subcommand: list available update rollback backup snapshots.
   if (sub === 'backups' || sub === 'backup') {
     const backups = listBackups()
     if (backups.length === 0) {
@@ -368,7 +373,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     )
   }
 
-  // 7. ROLLBACK — kembalikan berkas dari snapshot backup.
+  // Subcommand: restore files from a stored backup snapshot.
   if (sub === 'rollback' || sub === 'restore') {
     const targetId = (args[1] || '').trim() || null
     const res = await rollbackUpdate(targetId)
@@ -390,7 +395,7 @@ const handler = async (m, { args, command, usedPrefix }) => {
     return
   }
 
-  // 8. UNKNOWN SUBCOMMAND — panduan lengkap.
+  // 1. Guard: display full subcommand guide on unrecognized actions.
   return await m.reply(
     `*Subperintah Tidak Valid*\n\n` +
     `Subperintah \`${sub}\` tidak dikenali.\n\n` +

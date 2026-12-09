@@ -1,3 +1,8 @@
+/**
+ * @file plugins/general/stats.js
+ * Reports runtime telemetry, database sizes, memory usage, and host specifications.
+ */
+
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -25,6 +30,9 @@ const box = (title, rows) => {
   return text
 }
 
+/**
+ * Formats byte size of a file path on disk or returns 0 B when absent.
+ */
 function getPathSize(filePath) {
   if (fs.existsSync(filePath)) {
     return formatSize(fs.statSync(filePath).size)
@@ -33,6 +41,7 @@ function getPathSize(filePath) {
 }
 
 const handler = async (m, { conn }) => {
+  // 3. Work: collect runtime, database, memory, and OS metrics.
   const start = Date.now()
   const config = getConfig()
   const sys = getSystemInfo()
@@ -111,6 +120,7 @@ const handler = async (m, { conn }) => {
     }
   }
 
+  // 4. Deliver: send system report with pre-uploaded video banner or text fallback.
   if (cachedVideoBuffer) {
     if (!preUploadedVideo) {
       const media = await prepareWAMessageMedia(

@@ -1,3 +1,8 @@
+/**
+ * @file plugins/tools/stickeraudio.js
+ * Creates WhatsApp audioStickerMessage payloads via one-step, two-step, or URL pairing.
+ */
+
 import {
   prepareWAMessageMedia,
   generateWAMessageFromContent
@@ -16,7 +21,7 @@ const MAX_PENDING_SESSIONS = 200
 const URL_REGEX = /^https?:\/\/\S+$/i
 const CANCEL_KEYWORDS = ['cancel', 'reset', 'batal', 'hapus']
 
-// Penyimpanan sementara pasangan visual + audio untuk mode dua langkah.
+// Temporary per-chat/user pairing store for two-step visual and audio composition.
 const pendingSessions = new Map()
 
 function getSessionKey(m) {
@@ -237,7 +242,7 @@ async function dispatchAudioSticker(conn, m, visual, audio) {
 const handler = async (m, { conn, text, usedPrefix, command }) => {
   const trimmedText = (text || '').trim()
 
-  // Batalkan draf pemasangan dua langkah bila diminta.
+  // Handle cancellation of an active two-step draft before validating media inputs.
   if (CANCEL_KEYWORDS.includes(trimmedText.toLowerCase())) {
     const existing = getPendingSession(m)
     if (!existing) {
@@ -258,7 +263,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   let quotedVisual = extractVisualSource(m.quoted?.msg)
   let quotedAudio = extractAudioSource(m.quoted?.msg)
 
-  // Dukung balasan media sekali lihat (foto, video, stiker, atau pesan suara).
+  // Unwrap View-Once media quotes so visual or audio sources can be paired directly.
   if (m.quoted?.isViewOnce) {
     const extracted = await extractViewOnceMessage(conn, m.quoted)
     if (extracted.mediaType === 'audio') {
@@ -281,7 +286,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
   }
 
-  // Izinkan kirim gambar/video ber-caption perintah sambil membalas video untuk mengambil audionya.
+  // Allow sending visual media with caption while replying to a video to extract its audio track.
   if (currentVisual && !quotedAudio && quotedVisual && (quotedVisual.kind === 'video' || quotedVisual.kind === 'ptv')) {
     quotedAudio = {
       kind: 'video',
@@ -296,7 +301,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   const visualSource = currentVisual || quotedVisual
   const pending = getPendingSession(m)
 
-  // 1. GUARD — penjelasan kontekstual saat visual dan audio tidak ditemukan.
+  // 1. Guard: display contextual guidance when neither visual nor audio input is present.
   if (!visualSource && !quotedAudio) {
     if (m.quoted) {
       return await m.reply(
@@ -323,7 +328,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — pastikan argumen teks berupa tautan audio HTTP/HTTPS valid.
+  // 2. Validate: reject non-URL text arguments unless matching cancel keywords.
   if (trimmedText && !audioUrl) {
     return await m.reply(
       `*Tautan Audio Tidak Valid*\n\n` +
@@ -339,7 +344,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
   const hasPendingAudio = pending?.kind === 'audio'
   const hasPendingVisual = pending?.kind === 'visual'
 
-  // Mode dua langkah: simpan audio terlebih dahulu bila visual belum tersedia.
+  // Two-step mode: stage audio first when visual source is not yet paired.
   if (quotedAudio && !visualSource && !hasPendingVisual) {
     const rawAudio = quotedAudio.buffer || (await downloadMedia(quotedAudio.msg, quotedAudio.kind))
     const opus = await convertBufferToAudioStickerOpus(rawAudio)
@@ -360,7 +365,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // Mode dua langkah: simpan visual terlebih dahulu bila audio belum tersedia.
+  // Two-step mode: stage visual first when no explicit or pending audio source exists.
   if (visualSource && !isVideoVisual && !hasExplicitAudio && !hasPendingAudio) {
     const visual = await prepareVisualSticker(visualSource)
     savePendingSession(m, { kind: 'visual', visual })
@@ -373,7 +378,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — bangun payload visual WebP dan audio Opus berkualitas tinggi.
+  // 3. Work: encode WebP sticker and Opus audio payloads concurrently where applicable.
   let visualResult = null
   let audioResult = null
 
@@ -441,7 +446,7 @@ const handler = async (m, { conn, text, usedPrefix, command }) => {
     }
   }
 
-  // 4. DELIVER — kirim audioStickerMessage ke chat.
+  // 4. Deliver: dispatch composite audioStickerMessage payload.
   return await dispatchAudioSticker(conn, m, visualResult, audioResult)
 }
 

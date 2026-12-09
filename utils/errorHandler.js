@@ -1,3 +1,8 @@
+/**
+ * @file utils/errorHandler.js
+ * Centralized plugin execution lifecycle, error reporter, and uncaught exception traps.
+ */
+
 import logger from './logger.js'
 
 const c = {
@@ -8,9 +13,10 @@ const c = {
   gray: '\x1b[90m'
 }
 
-// ─── ERROR REPORTER (CONSOLE + WHATSAPP CHAT) ─────────────────────────────────
+/**
+ * Logs plugin execution failures to the console and dispatches a structured chat report.
+ */
 export async function handlePluginError(err, { m, command, usedPrefix }) {
-  // 1. Log formatted error details to terminal
   console.log(`\n${c.red}┌─ [-]  PLUGIN FAULT DETECTED ────────────────────────────────${c.reset}`)
   console.log(`${c.gray}│${c.reset}  Command ➜ ${c.yellow}${usedPrefix}${command}${c.reset}`)
   console.log(`${c.gray}│${c.reset}  Caller  ➜ ${c.yellow}${m.pushName || m.senderNumber}${c.reset} (${m.sender})`)
@@ -24,10 +30,8 @@ export async function handlePluginError(err, { m, command, usedPrefix }) {
   }
   console.log(`${c.red}└─────────────────────────────────────────────────────────────┘${c.reset}\n`)
 
-  // 2. Extract origin file and line number trace
   const originLine = err?.stack ? err.stack.split('\n')[1]?.trim() : 'Unknown Origin'
 
-  // 3. Dispatch structured error notice directly to WhatsApp chat
   try {
     await m.reply(
       `*Terjadi Kesalahan Eksekusi*\n\n` +
@@ -39,16 +43,16 @@ export async function handlePluginError(err, { m, command, usedPrefix }) {
   } catch {}
 }
 
-// ─── AUTOMATED REACTION & EXECUTION LIFECYCLE ─────────────────────────────────
+/**
+ * Executes a plugin entrypoint with chained non-blocking hourglass and completion reactions.
+ */
 export async function executePlugin(plugin, m, extra) {
-  // Fire pending reaction concurrently so the plugin begins immediately with 0ms wait,
-  // while chaining the completion reaction after it to guarantee ⌛ always precedes ✔️/✖️.
+  // Dispatch completion reaction after pending reaction so hourglass never overwrites final status.
   const pendingReact = m.react ? m.react('⌛').catch(() => {}) : Promise.resolve()
 
   try {
     logger.running(`Executing Command [${extra.usedPrefix}${extra.command}] from ${m.pushName || m.senderNumber}`)
 
-    // 1. Execute plugin entrypoint immediately (zero wait on ⌛ roundtrip)
     if (typeof plugin === 'function') {
       await plugin(m, extra)
     } else if (typeof plugin?.default === 'function') {
@@ -57,19 +61,16 @@ export async function executePlugin(plugin, m, extra) {
       throw new Error('Plugin entrypoint is not a valid callable function')
     }
 
-    // 2. Resolved reaction: Success (✔️) ordered after pending ⌛
     if (m.react) {
       pendingReact.then(() => m.react('✔️')).catch(() => {})
     }
 
     logger.success(`Command [${extra.usedPrefix}${extra.command}] executed cleanly.`)
   } catch (err) {
-    // 3. Rejected reaction: Failure (✖️) ordered after pending ⌛
     if (m.react) {
       pendingReact.then(() => m.react('✖️')).catch(() => {})
     }
 
-    // 4. Log traceback to console and notify chat
     await handlePluginError(err, {
       m,
       command: extra.command,
@@ -78,7 +79,9 @@ export async function executePlugin(plugin, m, extra) {
   }
 }
 
-// ─── GLOBAL UNCAUGHT PROCESS TRAP ─────────────────────────────────────────────
+/**
+ * Registers global process-level traps for uncaught exceptions and unhandled rejections.
+ */
 export function initGlobalErrorTrap() {
   process.on('uncaughtException', (err) => {
     logger.error('Global Uncaught Exception Trapped', err)

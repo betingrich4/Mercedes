@@ -1,3 +1,8 @@
+/**
+ * @file plugins/tools/rvo.js
+ * Extracts and forwards View-Once text and media messages across companion caches and PDO fallback.
+ */
+
 import {
   extractViewOnceSafe,
   convertBufferToPtt,
@@ -7,7 +12,7 @@ import {
 const handler = async (m, { conn, usedPrefix, command }) => {
   const target = m.quoted || (m.isViewOnce ? m : null)
 
-  // 1. GUARD — tampilkan panduan bila tidak membalas atau mengirim pesan sekali lihat.
+  // 1. Guard: require a quoted or direct View-Once message.
   if (!target) {
     return await m.reply(
       `*Buka Pesan Sekali Lihat*\n\n` +
@@ -17,7 +22,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 2. VALIDATE — tolak bila pesan target bukan sekali lihat.
+  // 2. Validate: verify target message carries View-Once metadata.
   if (!target.isViewOnce) {
     return await m.reply(
       `*Bukan Pesan Sekali Lihat*\n\n` +
@@ -26,7 +31,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
     )
   }
 
-  // 3. WORK — ekstrak konten sekali lihat melalui cache, SQLite, CRMDB, atau fallback PDO.
+  // 3. Work: recover payload through RAM, SQLite, CRMDB, and PDO resend layers.
   const outcome = await extractViewOnceSafe(conn, target)
   if (!outcome.ok) {
     const activeProfile = outcome.profile
@@ -72,7 +77,7 @@ const handler = async (m, { conn, usedPrefix, command }) => {
 
   const result = outcome.result
 
-  // 4. DELIVER — kirim media hasil ekstraksi dalam kualitas HD.
+  // 4. Deliver: dispatch extracted View-Once content in original format with HD flags.
   if (result.mediaType === 'text') {
     return await m.reply(
       `*Teks Sekali Lihat*\n\n` +
