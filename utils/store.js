@@ -254,6 +254,8 @@ const stmts = {
 
   getContact: db.prepare(`SELECT * FROM contacts WHERE jid = ? LIMIT 1`),
   getGroup: db.prepare(`SELECT * FROM groups WHERE id = ? LIMIT 1`),
+  markGroupStale: db.prepare(`UPDATE groups SET updatedAt = 0 WHERE id = ?`),
+  markAllGroupsStale: db.prepare(`UPDATE groups SET updatedAt = 0`),
   listGroups: db.prepare(`SELECT * FROM groups ORDER BY updatedAt DESC`),
   getPnFromLid: db.prepare(`SELECT pn FROM lid_mappings WHERE lid = ? LIMIT 1`),
   getLidFromPn: db.prepare(`SELECT lid FROM lid_mappings WHERE pn = ? LIMIT 1`),
@@ -487,12 +489,13 @@ function setGroupMetaRam(groupId, data) {
   setBoundedEntry(groupMetaRamCache, normId, { data, ts: Date.now() }, GROUP_META_RAM_MAX)
 }
 
-function getGroupMetaRam(groupId) {
+function getGroupMetaRam(groupId, maxAgeMs = GROUP_META_RAM_TTL_MS) {
   const normId = normalizeJidSafe(groupId)
   if (!normId) return null
   const entry = groupMetaRamCache.get(normId)
   if (!entry) return null
-  if (Date.now() - entry.ts > GROUP_META_RAM_TTL_MS) {
+  const effectiveTtl = maxAgeMs > 0 ? Math.min(GROUP_META_RAM_TTL_MS, maxAgeMs) : GROUP_META_RAM_TTL_MS
+  if (Date.now() - entry.ts > effectiveTtl) {
     groupMetaRamCache.delete(normId)
     return null
   }
@@ -536,6 +539,56 @@ function getMessageByIdRam(id) {
     return undefined
   }
   return entry.message
+}
+
+const MSG_FLUSH_INTERVAL_MS = 1500
+const MSG_FLUSH_BATCH_SIZE = 50
+const pendingMessageWrites = new Map()
+let msgFlushTimer = null
+
+const flushMessagesTx = db.transaction((rows) => {
+  for (const row of rows) {
+    stmts.insertMessage.run(row)
+  }
+})
+
+function flushPendingMessages() {
+  if (msgFlushTimer) {
+    clearTimeout(msgFlushTimer)
+    msgFlushTimer = null
+  }
+  if (pendingMessageWrites.size === 0) return 0
+  const batch = [...pendingMessageWrites.values()]
+  pendingMessageWrites.clear()
+  try {
+    flushMessagesTx(batch)
+    return batch.length
+  } catch {
+    return 0
+  }
+}
+
+function queueMessagePersist(remoteJid, id, message, { participant = null, fromMe = false, timestamp = Math.floor(Date.now() / 1000) } = {}) {
+  if (!remoteJid || !id || !message) return
+  setMessageRam(remoteJid, id, message)
+  pendingMessageWrites.set(`${remoteJid}:${id}`, {
+    id,
+    remoteJid,
+    participant: participant || null,
+    fromMe: fromMe ? 1 : 0,
+    message: serializeMessageJson(message),
+    timestamp: Number(timestamp || Math.floor(Date.now() / 1000))
+  })
+  if (pendingMessageWrites.size >= MSG_FLUSH_BATCH_SIZE) {
+    flushPendingMessages()
+    return
+  }
+  if (!msgFlushTimer) {
+    msgFlushTimer = setTimeout(() => {
+      flushPendingMessages()
+    }, MSG_FLUSH_INTERVAL_MS)
+    msgFlushTimer.unref?.()
+  }
 }
 
 const msgRetryMap = new Map()
@@ -730,6 +783,7 @@ export const store = {
   },
 
   close: () => {
+    flushPendingMessages()
     try {
       db.pragma('wal_checkpoint(TRUNCATE)')
     } catch {}
@@ -814,39 +868,32 @@ export const store = {
     ev.on('messages.upsert', ({ messages }) => {
       if (!Array.isArray(messages) || messages.length === 0) return
       const now = Date.now()
-      const tx = db.transaction((list) => {
-        for (const m of list) {
-          // Harvest PN <-> LID mappings carried on message keys.
-          if (m?.key) {
-            if (m.key.participant && m.key.participantAlt) {
-              saveLidPairInternal(m.key.participant, m.key.participantAlt, now)
-            }
-            if (m.key.remoteJid && m.key.remoteJidAlt) {
-              saveLidPairInternal(m.key.remoteJid, m.key.remoteJidAlt, now)
-            }
+      for (const m of messages) {
+        // Harvest PN <-> LID mappings carried on message keys.
+        if (m?.key) {
+          if (m.key.participant && m.key.participantAlt) {
+            saveLidPairInternal(m.key.participant, m.key.participantAlt, now)
           }
-          if (m?.key?.remoteJid === 'status@broadcast') continue
-          if (!m.message) continue
-          // Skip high-frequency protocol and reaction noise to minimize WAL write pressure.
-          const keys = Object.keys(m.message)
-          if (
-            keys.length > 0 &&
-            keys.every((k) => k === 'protocolMessage' || k === 'reactionMessage' || k === 'messageContextInfo')
-          ) {
-            continue
+          if (m.key.remoteJid && m.key.remoteJidAlt) {
+            saveLidPairInternal(m.key.remoteJid, m.key.remoteJidAlt, now)
           }
-          setMessageRam(m.key.remoteJid, m.key.id, m.message)
-          stmts.insertMessage.run({
-            id: m.key.id,
-            remoteJid: m.key.remoteJid,
-            participant: m.key.participant || null,
-            fromMe: m.key.fromMe ? 1 : 0,
-            message: serializeMessageJson(m.message),
-            timestamp: Number(m.messageTimestamp || Math.floor(now / 1000))
-          })
         }
-      })
-      tx(messages)
+        if (m?.key?.remoteJid === 'status@broadcast') continue
+        if (!m.message) continue
+        // Skip high-frequency protocol and reaction noise to minimize WAL write pressure.
+        const keys = Object.keys(m.message)
+        if (
+          keys.length > 0 &&
+          keys.every((k) => k === 'protocolMessage' || k === 'reactionMessage' || k === 'messageContextInfo')
+        ) {
+          continue
+        }
+        queueMessagePersist(m.key.remoteJid, m.key.id, m.message, {
+          participant: m.key.participant || null,
+          fromMe: Boolean(m.key.fromMe),
+          timestamp: Number(m.messageTimestamp || Math.floor(now / 1000))
+        })
+      }
     })
 
     ev.on('groups.upsert', (groups) => {
@@ -897,19 +944,35 @@ export const store = {
     })
 
     ev.on('group-participants.update', ({ id }) => {
-      if (id) deleteGroupMetaRam(id)
+      if (id) store.invalidateGroupMetadata(id)
     })
   },
 
+  rememberMessage: (remoteJid, id, message, opts = {}) => {
+    queueMessagePersist(remoteJid, id, message, opts)
+  },
+
+  flushPendingMessages: () => flushPendingMessages(),
+
   loadMessage: async (remoteJid, id) => {
+    if (!id) return undefined
     const ramHit = getMessageRam(remoteJid, id)
     if (ramHit) return ramHit
     try {
-      const row = stmts.getMessage.get(remoteJid, id)
-      if (!row) return undefined
-      const msg = deserializeMessageJson(row.message)
-      if (msg) setMessageRam(remoteJid, id, msg)
-      return msg
+      const row = remoteJid ? stmts.getMessage.get(remoteJid, id) : undefined
+      if (row) {
+        const msg = deserializeMessageJson(row.message)
+        if (msg) setMessageRam(remoteJid, id, msg)
+        return msg
+      }
+      // Fallback by message ID when retry receipts arrive under a different PN/LID JID format.
+      const ramById = getMessageByIdRam(id)
+      if (ramById) return ramById
+      const rowById = stmts.getMessageById.get(id)
+      if (!rowById) return undefined
+      const msgById = deserializeMessageJson(rowById.message)
+      if (msgById) setMessageRam(remoteJid, id, msgById)
+      return msgById
     } catch {
       return undefined
     }
@@ -999,13 +1062,17 @@ export const store = {
     return stmts.getLidMappingsCount.get()?.count || 0
   },
 
-  getGroupMetadata: (groupId) => {
+  getGroupMetadata: (groupId, options = {}) => {
     if (!groupId) return null
     const normId = normalizeJidSafe(groupId)
-    const ramHit = getGroupMetaRam(normId)
+    const maxAgeMs = Number(options?.maxAgeMs || 0)
+    const ramHit = getGroupMetaRam(normId, maxAgeMs > 0 ? maxAgeMs : GROUP_META_RAM_TTL_MS)
     if (ramHit) return ramHit
     const row = stmts.getGroup.get(normId)
     if (!row?.metadata) return null
+    if (maxAgeMs > 0 && (!row.updatedAt || Date.now() - Number(row.updatedAt) > maxAgeMs)) {
+      return undefined
+    }
     try {
       const parsed = JSON.parse(row.metadata)
       if (parsed) setGroupMetaRam(normId, parsed)
@@ -1018,9 +1085,16 @@ export const store = {
   invalidateGroupMetadata: (groupId) => {
     if (!groupId) {
       groupMetaRamCache.clear()
+      try {
+        stmts.markAllGroupsStale.run()
+      } catch {}
       return
     }
     deleteGroupMetaRam(groupId)
+    try {
+      const normId = normalizeJidSafe(groupId)
+      if (normId) stmts.markGroupStale.run(normId)
+    } catch {}
   },
 
   pruneRamCaches: () => {

@@ -928,7 +928,7 @@ This major release hardens Marimo for uninterrupted 24/7 server deployments by i
 
 [+] 3. 24/7 Session Stability, Anti-False-Logout Gate & Socket Watchdog (`index.js`)
     › Reconnect & Auth Resilience:
-      - Set `fireInitQueries: false` on `makeWASocket` to eliminate heavy initial IQ bursts on reconnect.
+      - Enabled `fireInitQueries: true` on `makeWASocket` so `serverProps` (`lidTrustedTokenIssueToLid`, `privacyTokenOn1to1`), privacy settings, and blocklist stay synchronized on connect.
       - Added an Anti-False-Logout `401` Verification Gate (`consecutive401`, `hasEverOpened`, `hardLogoutDetail` regex `device_removed|logged_out|deleted`) that performs one clean `5s` verification reconnect on transient `401` disconnects before purging SQLite credentials.
       - Added a `15s` + jitter backoff cooldown on `DisconnectReason.connectionReplaced` (`440`) and a `30s` `stabilityTimer` gate after `connection === 'open'` before resetting `reconnectAttempt` and `consecutive401`.
     › Zombie WebSocket Watchdog & Networking Guards:
@@ -941,22 +941,33 @@ This major release hardens Marimo for uninterrupted 24/7 server deployments by i
     › Codebase-Wide JSDoc & Why-Only Comment Standardization (`40 .js` modules):
       - Cleaned legacy, duplicate, and decorative comments across `index.js`, `handler.js`, `utils/*.js`, and `plugins/**/*.js`, standardizing every `.js` file with a `@file` header, concise JSDoc blocks on exported functions, uniform 4-phase markers (`Guard` / `Validate` / `Work` / `Deliver`) inside plugins, and why-only inline notes.
 
+[+] 5. Group E2EE Decryption Fixes, PN/LID Retry Fallback, Batched SQLite Writes & `elaina-baileys` `v1.4.13` Sync (`index.js`, `handler.js`, `utils/store.js`)
+    › Group Metadata TTL & SQLite Stale Invalidation (`utils/store.js`, `index.js`, `handler.js`):
+      - Updated `getGroupMetadata(groupId, { maxAgeMs })` to enforce SQLite `updatedAt` freshness (`5m` TTL) and added `markGroupStale` (`updatedAt = 0`) on `invalidateGroupMetadata()` and `group-participants.update`, eliminating stale participant lists and missing SenderKeys ("Waiting for this message...").
+      - Wrapped `sock.groupMetadata` to persist fresh fetches to SQLite/RAM automatically, and applied `{ maxAgeMs: GROUP_CACHE_TTL_MS }` to `handler.js` `getCachedGroupOnly()`.
+    › PN ↔ LID Retry Receipt Fallback & Outbound RAM Capture (`utils/store.js`, `index.js`):
+      - Added `getMessageByIdRam` / `getMessageById` ID fallback inside `loadMessage(remoteJid, id)` so E2EE retry receipts arriving under an alternate PN or LID JID resolve reliably.
+      - Wrapped `sock.sendMessage` with `store.rememberMessage()` so outbound messages enter RAM immediately before `upsertMessage` nextTick.
+    › Batched SQLite Writes, Debounced Creds & Engine Sync (`utils/store.js`, `index.js`, `handler.js`):
+      - Replaced synchronous per-message SQLite inserts in `messages.upsert` with `pendingMessageWrites` batched transactions (`1500ms` / `50` rows, flushed synchronously in `store.close()`).
+      - Added `200ms` `creds.update` write coalescing (`scheduleCredsSave` / `flushCredsNow`), surfaced genuine `libsignal` / Baileys `pino` (`level: 'error'`) decryption errors, expanded `CLOCK_SKEW_TOLERANCE_MS` to `10s`, and synced `@rexxhayanasi/elaina-baileys` to `v1.4.13` (WA Web rev `1058158725`).
+
 ✧ File Modification Matrix (v1.9.0 vs v2.0.0) ✧
 
-› package.json & config.json        ➔ Bumped release version from `1.9.0` to `2.0.0`.
-› index.js                          ➔ Added `fireInitQueries: false`, Anti-False-Logout `401` gate, `440` cooldown, `30s` stability reset timer, `60s` Zombie WebSocket watchdog, `rate-overlimit` pairing stop-guard, real-time group cache invalidation, `AbortSignal.timeout(10000)`, scheduled WAL/CRM maintenance, and standardized comments.
-› handler.js                        ➔ Capped `groupCache` to `300` entries, exported `invalidateGroupCache()`, and standardized `@file` / JSDoc comments.
+› package.json & config.json        ➔ Bumped release version from `1.9.0` to `2.0.0`; synced `@rexxhayanasi/elaina-baileys` to `v1.4.13`.
+› index.js                          ➔ Enabled `fireInitQueries: true`, `5m` TTL `cachedGroupMetadata`, `sock.groupMetadata` & `sock.sendMessage` store wrappers, `200ms` debounced `creds.update` (`flushCredsNow`), `pino` `error` logging, Anti-False-Logout `401` gate, `440` cooldown, `30s` stability reset timer, `60s` Zombie WebSocket watchdog, `rate-overlimit` pairing stop-guard, real-time group cache invalidation, `AbortSignal.timeout(10000)`, scheduled WAL/CRM maintenance, and standardized comments.
+› handler.js                        ➔ Capped `groupCache` to `300` entries, enforced `5m` SQLite freshness in `getCachedGroupOnly()`, expanded `CLOCK_SKEW_TOLERANCE_MS` to `10s`, exported `invalidateGroupCache()`, and standardized `@file` / JSDoc comments.
 › ./utils/companionPlatform.js      ➔ Upgraded dual-path `SMB_ANDROID` hook (`src/protocol` + `src/Utils`), added Node `20.6+` `module.register` fallback, exported `isSmbAndroidHookSupported()`, and standardized comments.
-› ./utils/store.js                  ➔ Added bounded LRU RAM caches (`groupMetaRamCache` 300, `messageRamCache` / `messageByIdRamCache` 2000), `status@broadcast` skip, `invalidateGroupMetadata()`, `pruneRamCaches()`, `checkpointWal()`, and standardized comments.
+› ./utils/store.js                  ➔ Added bounded LRU RAM caches (`groupMetaRamCache` 300, `messageRamCache` / `messageByIdRamCache` 2000), `maxAgeMs` SQLite group TTL + `markGroupStale` invalidation, PN/LID `id` fallback in `loadMessage()`, `rememberMessage()` + batched `messages.upsert` flushing (`flushPendingMessages()`), `status@broadcast` skip, `pruneRamCaches()`, `checkpointWal()`, and standardized comments.
 › ./utils/crmstore.js               ➔ Excluded `status@broadcast` in `saveMessagesBatchTx`, added 7-day `pruneOldRecords()`, and standardized JSDoc comments.
 › ./plugins/owner/spamedit.js       ➔ NEW: Owner session edit stress-test command (`!spamedit` / `!testedit`) with `status`/`stop` and latency stats.
 › ./utils/*.js & ./plugins/**/*.js  ➔ Standardized `@file` headers, JSDoc contracts, plugin 4-phase markers, and why-only inline comments across all 40 JS files (updated `getAppVersion()` fallback to `2.0.0` in `utils/logger.js`).
-› README.md & CHANGELOG.md          ➔ Bumped version to `2.0.0`, updated `Node.js >= 20.6`, documented 24/7 hardening, LRU caches, and `!spamedit`, and appended v2.0.0 release notes.
+› README.md & CHANGELOG.md          ➔ Bumped version to `2.0.0`, updated `Node.js >= 20.6`, documented 24/7 hardening, LRU caches, `!spamedit`, and appended v2.0.0 release & stability hotfix notes.
 
 ✧ Metadata ✧
 
 › Version : 2.0.0
-› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys)
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ v1.4.13)
 › Storage : SQLite (WAL Mode)
 › Author  : habNoir
 

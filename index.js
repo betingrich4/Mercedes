@@ -65,8 +65,6 @@ const LIBSIGNAL_NOISE_PATTERNS = [
   'Closing open session in favor of incoming prekey bundle',
   'Decrypted message with closed session.',
   'Migrating session to:',
-  'Failed to decrypt message with any known session',
-  'Session error:',
   'SessionEntry {'
 ]
 
@@ -210,7 +208,39 @@ async function startWorker() {
   let reconnectTimer = null
   let reconnectAttempt = 0
   let credsSaveQueue = Promise.resolve()
+  let credsSaveTimer = null
+  let activeSaveCreds = null
   let isGracefulShutdown = false
+
+  const flushCredsNow = async () => {
+    if (credsSaveTimer) {
+      clearTimeout(credsSaveTimer)
+      credsSaveTimer = null
+      if (typeof activeSaveCreds === 'function') {
+        const fn = activeSaveCreds
+        credsSaveQueue = credsSaveQueue
+          .then(() => fn())
+          .catch((err) => logger.warn(`Credential flush warning: ${err?.message || err}`))
+      }
+    }
+    try {
+      await credsSaveQueue
+    } catch {}
+  }
+
+  const scheduleCredsSave = (saveCredsFn) => {
+    activeSaveCreds = saveCredsFn
+    if (credsSaveTimer) return
+    credsSaveTimer = setTimeout(() => {
+      credsSaveTimer = null
+      const fn = activeSaveCreds
+      if (typeof fn !== 'function') return
+      credsSaveQueue = credsSaveQueue
+        .then(() => fn())
+        .catch((err) => logger.warn(`Credential flush warning: ${err?.message || err}`))
+    }, 200)
+    credsSaveTimer.unref?.()
+  }
   let pairingCodeRequested = false
   let lastFrameAt = Date.now()
   let consecutive401 = 0
@@ -376,9 +406,7 @@ async function startWorker() {
     teardownSocket(activeSock)
     activeSock = null
 
-    try {
-      await credsSaveQueue
-    } catch {}
+    await flushCredsNow()
 
     // Allow server ~1s to release the session cleanly so immediate respawn avoids 440 conflict.
     await new Promise((r) => setTimeout(r, 1000))
@@ -412,7 +440,7 @@ async function startWorker() {
     }
     logger.info(`Companion Profile ➜ ${activeProfile.label}`)
 
-    const pinoLogger = pino({ level: 'silent' })
+    const pinoLogger = pino({ level: 'error' })
 
     const sock = makeWASocket({
       auth: {
@@ -430,7 +458,7 @@ async function startWorker() {
       shouldSyncHistoryMessage: ({ syncType }) =>
         syncType === proto.HistorySync.HistorySyncType.INITIAL_BOOTSTRAP,
       shouldIgnoreJid: (jid) => jid === 'status@broadcast',
-      fireInitQueries: false,
+      fireInitQueries: true,
       keepAliveIntervalMs: 25000,
       connectTimeoutMs: 30000,
       defaultQueryTimeoutMs: 60000,
@@ -443,8 +471,33 @@ async function startWorker() {
       msgRetryCounterCache: store.msgRetryCounterCache,
 
       getMessage: async (key) => await store.loadMessage(key.remoteJid, key.id),
-      cachedGroupMetadata: async (jid) => store.getGroupMetadata(jid)
+      cachedGroupMetadata: async (jid) => store.getGroupMetadata(jid, { maxAgeMs: 5 * 60 * 1000 })
     })
+
+    if (typeof sock.groupMetadata === 'function') {
+      const rawGroupMetadata = sock.groupMetadata.bind(sock)
+      sock.groupMetadata = async (jid) => {
+        const data = await rawGroupMetadata(jid)
+        if (data && jid) {
+          store.saveGroupMetadata(jid, data)
+        }
+        return data
+      }
+    }
+
+    if (typeof sock.sendMessage === 'function') {
+      const rawSendMessage = sock.sendMessage.bind(sock)
+      sock.sendMessage = async (jid, content, options) => {
+        const sent = await rawSendMessage(jid, content, options)
+        if (sent?.key?.id && sent?.message) {
+          store.rememberMessage(sent.key.remoteJid || jid, sent.key.id, sent.message, {
+            fromMe: true,
+            timestamp: Number(sent.messageTimestamp || Math.floor(Date.now() / 1000))
+          })
+        }
+        return sent
+      }
+    }
 
     activeSock = sock
     lastFrameAt = Date.now()
@@ -480,11 +533,9 @@ async function startWorker() {
       pairingGuard.cleanup()
     }
 
-    // Serialize credential writes so rapid pre-key/session updates never race on SQLite.
+    // Coalesce rapid pre-key/session updates and serialize writes on SQLite.
     sock.ev.on('creds.update', () => {
-      credsSaveQueue = credsSaveQueue
-        .then(() => saveCreds())
-        .catch((err) => logger.warn(`Credential flush warning: ${err?.message || err}`))
+      scheduleCredsSave(saveCreds)
     })
 
     store.bind(sock.ev)
@@ -573,7 +624,7 @@ async function startWorker() {
         stabilityTimer.unref?.()
         if (state.creds && !state.creds.companionProfile && activeProfile.id !== 'web') {
           state.creds.companionProfile = activeProfile.id
-          credsSaveQueue = credsSaveQueue.then(() => saveCreds()).catch(() => {})
+          scheduleCredsSave(saveCreds)
         }
         if (reconnectTimer) {
           clearTimeout(reconnectTimer)
@@ -617,7 +668,7 @@ async function startWorker() {
             reconnectTimer = null
             if (isGracefulShutdown) return
             try {
-              await credsSaveQueue
+              await flushCredsNow()
               const freshAuth = await store.getAuthState()
               let nextProfileId = profileId
               if (
@@ -807,7 +858,7 @@ async function startWorker() {
         reconnectTimer = null
         if (isGracefulShutdown) return
         try {
-          await credsSaveQueue
+          await flushCredsNow()
           const freshAuth = await store.getAuthState()
           await connectToWhatsApp(
             freshAuth.state,
