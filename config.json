@@ -1,23 +1,23 @@
 {
-  "botName": "Marimo",
-  "ownerName": "habNoir",
-  "botVersion": "2.0.6",
+  "botName": "Mercedes",
+  "ownerName": "Mercedes Owner",
+  "botVersion": "1.0.0",
   "deviceProfile": "auto",
   "ownerNumbers": [
-    "628138174768"
+    "254740007567"
   ],
   "stickerData": {
-    "packname": "Marimo",
-    "author": "habNoir"
+    "packname": "Mercedes",
+    "author": "Mercedes"
   },
   "channelID": "120363429995207955@newsletter",
   "callDebug": false,
   "defaultGroupBlacklist": true,
   "autoUpdate": {
-    "enabled": true,
+    "enabled": false,
     "autoApply": false,
     "mode": "safe",
-    "repo": "habNoir/marimo",
+    "repo": "your-username/mercedes",
     "branch": "main",
     "checkIntervalHours": 6,
     "notifyOwner": true,
