@@ -2,7 +2,7 @@
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│  Marimo ── v2.0.5                                           │
+│  Marimo ── v2.0.6                                           │
 │  WhatsApp Multi-Device Autonomous Engine                    │
 │  Built on Elaina-Baileys Modernized Socket Architecture     │
 └─────────────────────────────────────────────────────────────┘
@@ -130,7 +130,7 @@ Edit `config.json` to match your setup:
 {
   "botName": "Marimo",
   "ownerName": "habNoir",
-  "botVersion": "2.0.5",
+  "botVersion": "2.0.6",
   "deviceProfile": "auto",
   "ownerNumbers": [
     "628138174768"

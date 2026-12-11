@@ -1024,3 +1024,56 @@ This release introduces live WhatsApp Group Voice Chat ("Berbincang Grup") music
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v2.0.6 ✧
+› Multi-Tier YouTube Fallback (`LOGIN_REQUIRED` Fix), Pre-Mastered `StreamType.Raw` VoIP Audio & Bufferbloat Control, Self-Healing Group Epoch Encryption, Active Voice Chat `411`/`412` Recovery & Pairing Stabilization (`516`/`401`)
+
+This release hardens `!playcall` audio quality, multi-participant Voice Chat stability, datacenter YouTube downloads, active Voice Chat auto-join & `411`/`412` recovery, and Regular WhatsApp Pairing Code reliability (`516`/`401`).
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Multi-Tier YouTube Fallback & VoIP PCM Audio Mastering (`utils/voipPlayer.js`, `plugins/tools/playcall.js`)
+    › Datacenter `LOGIN_REQUIRED` / HTML Rejection Bypass (`resolveAndDownloadYouTubeAudio`):
+      - Added `ANDROID_VR` to `INNERTUBE_CLIENTS` alongside `ANDROID`/`IOS` and prevented recoverable playability failures (`LOGIN_REQUIRED`, `UNPLAYABLE`, HTTP errors) from aborting before fallback tiers execute.
+      - Added `fetchYouTubeOembedMeta()` (`youtube.com/oembed`) for reliable track metadata and chained `fetchFallbackAudioCandidates()` (`apis.davidcyriltech.my.id/download/ytmp3` + `ytmp4`) plus optional local `yt-dlp` fallback (`YTDLP_PATH` / `YT_COOKIES_PATH`), rejecting HTML/JSON error pages early inside `downloadAudioStreamToFile()`.
+    › Pre-Transcoded Anti-Clipping `StreamType.Raw` Audio (`transcodeAudioToVoipPcm`, `startTrackPlayback`):
+      - Pre-transcodes downloaded tracks via `ffmpeg-static` into clean `16 kHz` mono `s16le` `.pcm` files with dynamic loudness normalization & anti-clipping headroom (`volume=0.78,highpass=f=55,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.85:m=6,alimiter=limit=0.88`, with minimal filter fallbacks), computing exact PCM duration before playback starts and streaming via `fs.createReadStream(..., { highWaterMark: 64 * 1024 })` (`StreamType.Raw`) with zero live FFmpeg CPU spikes.
+    › DataChannel Bufferbloat & SDP Tuning (`createVoiceChatRelayDialer`, `buildRelayAnswerSdp`):
+      - Reduced `RELAY_SHED_ALL_BYTES` from `120_000` to `24_000` bytes to prevent multi-second SCTP queue lag spikes when peers stutter, and aligned `a=max-message-size:1500`.
+
+[+] 2. Multi-Participant Group Rekey Resilience & `411`/`412` Voice Chat Recovery (`utils/voipPlayer.js`, `plugins/tools/playcall.js`)
+    › Resilient Group Epoch Key Rotation (`assertSessionsResilient`, `getUSyncDevicesResilient`, `warmGroupCallSessions`):
+      - Wrapped `sock.assertSessions()` and `sock.getUSyncDevices()` with `8s` timeouts + per-JID `Promise.allSettled` fallbacks and added automatic single-retry forced session assertion inside `createVoiceChatSignalRepositoryProxy().encryptMessage()` so a single stale/laggy device never breaks `requireAll` group call rekeying.
+      - Proactively warms group participant sessions in the background at call start/join, `participantJoin`, `rosterUpdate`, and `groupRekeyFailed`, and ensures `AudioPlayer` resumes cleanly across `skip`, `replace`, and state transitions via `ensureSessionPlayback()`.
+    › Active Voice Chat Retention & `411`/`412` Precondition Recovery (`recordIncomingOfferNode`, `tryJoinExistingGroupVoiceChat`, `playYouTubeInGroupCall`):
+      - Extended `extractOfferGroupJid()` to check `<group_info>` and `node.attrs.from`, stripped `offline` flags during `manager.ingest()` replay, added `resetCallManager()` replay when an existing `VoipEngine` already processed a `callId` before `!pc stop`, and separated `removePendingOnlyById()` from `removeObservedCallById()` so ring timeouts preserve `observedGroupOffers` for up to `6h` until `group_call_ended`.
+      - Refreshes live `sock.groupMetadata(groupJid)` before placing offers instead of using 5-minute-cached metadata, awaits `pendingTeardownPromise` (`hangup()` race-guard), prioritizes `@lid` targets & requester aliases (`store.getAllAliases` / `getLid`), filters non-user/Meta-AI JIDs (`isValidGroupCallTargetJid`), rejects unsupported `isCommunityAnnounce` groups cleanly, pre-warms requester devices (`primaryTargets[0]`), retries `412` with `[primaryTargets[0]]`, and falls back to `phash`-tagged lightweight offers (`resolveGroupVoiceChatPhash`) on large groups (`> 31` participants).
+      - Added distinct `411` and large-group `412` guidance in `plugins/tools/playcall.js`.
+
+[+] 3. WhatsApp Regular & Android Companion Pairing Stabilization (`utils/companionPlatform.js`, `utils/pairingGuard.js`, `index.js`)
+    › Accurate Companion Routing & Handshake Alignment:
+      - Routed `WhatsApp Regular` accounts (and default unconfirmed detections) cleanly to `web` (`Chrome Desktop`) in `detectAccountProfile()` while preserving `smb_android` (`SMB Android Companion` with `!rvo`) for WhatsApp Business accounts, eliminating `516` -> `401` rejections on Regular accounts on first try.
+      - Aligned `android` and `smb_android` browser tuples to `['Android', 'Chrome', '14.0.0']` (`getCompanionPlatformId` = `'1'`), kept `patchValidateConnectionSource()` emitting `webInfo` strictly for `smb_android` / `web` (preserving native `!payload.webInfo` for `android`), and ensured `bindPairingCodeGuard` awaits `waitForSocketOpen()` before sending fallback queries.
+      - Added immediate credential flushing (`flushCredsNow()`) on `isNewLogin`, `cancelPendingCredsSave()` prior to `clearAuth()`, pre-open `516` loop detection (`preOpen516Count >= 2`), and automatic `android`/`smb_android` -> `web` Pairing Code failover in `index.js`.
+
+✧ File Modification Matrix (v2.0.5 vs v2.0.6) ✧
+
+› package.json, config.json, utils/logger.js & README.md ➔ Bumped release version from `2.0.5` to `2.0.6`.
+› ./utils/voipPlayer.js             ➔ Added multi-tier YouTube fallback + `oEmbed` + HTML rejection, pre-transcoded `StreamType.Raw` `.pcm` mastering, `24_000` byte relay shed cap + `max-message-size:1500`, resilient `assertSessions`/`getUSyncDevices`/`encryptMessage` proxies + session pre-warming, `ensureSessionPlayback()`, offline-safe `observedGroupOffers` + `resetCallManager()`, live `groupMetadata` refresh, `pendingTeardownPromise` guard, and `412` single-requester retry.
+› ./plugins/tools/playcall.js       ➔ Added distinct `411` and `412` Voice Chat diagnostics and `Tidak diketahui` duration fallback.
+› ./utils/companionPlatform.js      ➔ Aligned `android`/`smb_android` browser tuples to `['Android', 'Chrome', '14.0.0']`, kept `webInfo` scoped cleanly to `smb_android` / `web`, and routed Regular accounts to stable `web` Pairing Code while keeping `smb_android` for Business.
+› ./utils/pairingGuard.js           ➔ Awaited `sock.waitForSocketOpen()` before custom pairing requests when fallback guard triggers.
+› index.js                          ➔ Flushed creds on `isNewLogin`, canceled pending debounced saves before `clearAuth()`, handled pre-open `516` restart/loop detection, added `android`/`smb_android` -> `web` Pairing Code failover, and logged resolved companion modes clearly.
+› CHANGELOG.md                      ➔ Appended v2.0.6 release notes.
+
+✧ Metadata ✧
+
+› Version : 2.0.6
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ a063cdd / v1.4.13)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir

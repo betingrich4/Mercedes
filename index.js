@@ -215,6 +215,13 @@ async function startWorker() {
   let activeSaveCreds = null
   let isGracefulShutdown = false
 
+  const cancelPendingCredsSave = () => {
+    if (credsSaveTimer) {
+      clearTimeout(credsSaveTimer)
+      credsSaveTimer = null
+    }
+  }
+
   const flushCredsNow = async () => {
     if (credsSaveTimer) {
       clearTimeout(credsSaveTimer)
@@ -247,7 +254,9 @@ async function startWorker() {
   let pairingCodeRequested = false
   let lastFrameAt = Date.now()
   let consecutive401 = 0
+  let preOpen516Count = 0
   let hasEverOpened = false
+  let androidWebFallbackUsed = false
   let stabilityTimer = null
   let gempaWatcherInterval = null
   let stopHotReloader = null
@@ -597,7 +606,11 @@ async function startWorker() {
 
     sock.ev.on('connection.update', async (update) => {
       if (connSeq !== activeConnSeq) return
-      const { connection, lastDisconnect, qr } = update
+      const { connection, lastDisconnect, qr, isNewLogin } = update
+
+      if (isNewLogin) {
+        await flushCredsNow()
+      }
 
       if (qr && !isAuthCredsComplete(state.creds)) {
         if (authMethod === '1' && phoneNumber) {
@@ -616,6 +629,7 @@ async function startWorker() {
 
       if (connection === 'open') {
         hasEverOpened = true
+        preOpen516Count = 0
         lastFrameAt = Date.now()
         if (stabilityTimer) clearTimeout(stabilityTimer)
         stabilityTimer = setTimeout(() => {
@@ -664,7 +678,18 @@ async function startWorker() {
         const reason = err?.message || 'Unknown'
         const streamDetail = err?.data?.tag || err?.data?.attrs?.reason || ''
         const isLoggedOut = statusCode === DisconnectReason.loggedOut
-        const isRestartRequired = statusCode === DisconnectReason.restartRequired
+        if (statusCode === 516 && !hasEverOpened) {
+          preOpen516Count++
+        }
+        const isPreOpenAndroid516Loop =
+          statusCode === 516 &&
+          !hasEverOpened &&
+          (profileId === 'android' || profileId === 'smb_android') &&
+          !androidWebFallbackUsed &&
+          preOpen516Count >= 2
+        const isRestartRequired =
+          statusCode === DisconnectReason.restartRequired ||
+          (statusCode === 516 && !hasEverOpened && !isPreOpenAndroid516Loop)
 
         const scheduleReconnectAfterClose = (delayMs, nextToggleAllowed = true) => {
           if (reconnectTimer) return
@@ -700,9 +725,52 @@ async function startWorker() {
           }, delayMs)
         }
 
-        if (isLoggedOut) {
+        if (isLoggedOut || isPreOpenAndroid516Loop) {
           consecutive401++
           const hardLogoutDetail = /device_removed|logged_out|deleted/i.test(String(streamDetail || reason || ''))
+
+          // If WhatsApp rejects Android/SMB companion immediately after pairing (before first open),
+          // cancel pending debounced saves, clear the rejected registration, and fail over once to Web Browser mode.
+          if (
+            !hasEverOpened &&
+            (profileId === 'android' || profileId === 'smb_android') &&
+            !androidWebFallbackUsed
+          ) {
+            androidWebFallbackUsed = true
+            consecutive401 = 0
+            preOpen516Count = 0
+            pairingCodeRequested = false
+            logger.warn(
+              `Companion profile (${profileId}) pairing rejected (${statusCode || '401'}). Switching to Web Browser (Chrome Desktop) for Pairing Code...`
+            )
+            cancelPendingCredsSave()
+            await credsSaveQueue.catch(() => {})
+            try {
+              if (clearAuth) await clearAuth()
+            } catch {}
+            teardownSocket(sock)
+            if (activeSock === sock) activeSock = null
+            reconnectTimer = setTimeout(async () => {
+              reconnectTimer = null
+              if (isGracefulShutdown) return
+              try {
+                const freshAuth = await store.getAuthState()
+                selectedProfile = 'web'
+                await connectToWhatsApp(
+                  freshAuth.state,
+                  freshAuth.saveCreds,
+                  freshAuth.clearAuth,
+                  authMethod,
+                  phoneNumber,
+                  'web',
+                  false
+                )
+              } catch (reconnErr) {
+                logger.error('Web Companion Fallback Failure', reconnErr)
+              }
+            }, 2500)
+            return
+          }
 
           // Verify transient 401 drops once on previously active sessions before purging credentials.
           if (!hardLogoutDetail && hasEverOpened && consecutive401 < 2) {
@@ -949,8 +1017,11 @@ async function startWorker() {
         const typeLabel = detected.accountType === 'business'
           ? 'WhatsApp Business'
           : 'WhatsApp Regular'
+        const modeLabel = selectedProfile === 'smb_android'
+          ? 'SMB Android Companion'
+          : 'Web Browser (Chrome Desktop)'
         const nameHint = detected.displayName ? ` (${detected.displayName})` : ''
-        logger.info(`Account Detected ➜ ${typeLabel}${nameHint} [source: ${detected.source}]`)
+        logger.info(`Account Detected ➜ ${typeLabel}${nameHint} [source: ${detected.source}] ➜ ${modeLabel}`)
       }
 
       logger.process('Negotiating pairing code allocation...\n')

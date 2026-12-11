@@ -11,9 +11,9 @@ import { detectViewOnce, getMessageContent } from './myfunction.js'
 function getAppVersion() {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8'))
-    return String(pkg.version || '2.0.5').trim()
+    return String(pkg.version || '2.0.6').trim()
   } catch {
-    return '2.0.5'
+    return '2.0.6'
   }
 }
 

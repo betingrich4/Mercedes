@@ -154,6 +154,10 @@ export function bindPairingCodeGuard(sock, options = {}) {
       return await originalRequestPairingCode(phoneNumber, customPairingCode)
     }
 
+    if (typeof sock.waitForSocketOpen === 'function') {
+      await sock.waitForSocketOpen().catch(() => {})
+    }
+
     const guardMs = pairingCodeTimeoutMs + PAIRING_RESPONSE_GRACE_MS
     const timer = setTimeout(() => {
       log?.warn?.(`Pairing code for +${normalizedNumber} expired without confirmation.`)

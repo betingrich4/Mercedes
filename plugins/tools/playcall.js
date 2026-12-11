@@ -215,6 +215,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
     url: parsedYt.canonicalUrl,
     requestedBy: m.pushName || m.senderNumber || '',
     requestedByJid: m.sender || '',
+    requestedByAltJid: m.senderAlt || '',
     replaceCurrent: isReplace
   })
 
@@ -255,13 +256,30 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
         `Siaran langsung (live stream) YouTube belum didukung untuk pemutaran panggilan suara.`
       )
     }
+    if (result.reason === 'community_announce_not_supported') {
+      return await m.reply(
+        `*Grup Pengumuman Komunitas Tidak Didukung*\n\n` +
+        `Saluran pengumuman komunitas tidak mendukung pembukaan Berbincang Grup.`
+      )
+    }
     if (result.reason === 'offer_rejected') {
-      const detail = result.code === '412'
-        ? `Server WhatsApp menolak permintaan Berbincang Grup (\`412 Precondition Failed\`). Kemungkinan penyebab:\n` +
-          `- Masih ada Berbincang Grup aktif di grup ini yang belum terdeteksi dari sesi sebelumnya\n` +
-          `- Grup menerapkan pembatasan panggilan atau pembatasan admin grup\n` +
-          `- Status keanggotaan grup atau sesi perangkat belum sinkron`
-        : `Server WhatsApp menolak permintaan Berbincang Grup (kode \`${result.code}\`).`
+      const sizeHint = result.participantTotal > 31
+        ? ` pada grup besar (\`${result.participantTotal}\` anggota)`
+        : ''
+      const adminHint = result.announce
+        ? `\n- Pastikan bot berstatus *Admin* karena grup ini mengaktifkan mode *Hanya Admin*`
+        : ''
+      const detail = result.code === '411'
+        ? `Server WhatsApp menolak membuka Berbincang Grup baru (kode \`411\`) karena sudah ada Berbincang Grup aktif yang belum memiliki undangan ke sesi bot saat ini.\n\n` +
+          `*Cara Mengatasi:*\n` +
+          `- Akhiri dulu Berbincang Grup yang sedang berjalan, lalu kirim ulang \`${usedPrefix}${command} <tautan_yt>\` agar bot membuka ruang dan memutar audio\n` +
+          `- Atau pastikan bot sudah online ketika Berbincang Grup dibuka agar bot otomatis menerima undangan dan bisa langsung bergabung`
+        : result.code === '412'
+          ? `Server WhatsApp menolak pembukaan Berbincang Grup${sizeHint} (kode \`412\` Precondition Failed). Umumnya terjadi karena grup besar melebihi batas/aturan Voice Chat server, masih ada sesi Voice Chat tersisa tanpa undangan bot, atau grup membatasi panggilan.\n\n` +
+            `*Cara Mengatasi:*\n` +
+            `- Pastikan tidak ada Berbincang Grup yang masih menggantung di grup ini${adminHint}\n` +
+            `- Jika grup memiliki ratusan anggota, buka Voice Chat manual lebih dulu saat bot online agar bot otomatis bergabung`
+          : `Server WhatsApp menolak permintaan Berbincang Grup (kode \`${result.code}\`).`
       return await m.reply(
         `*Gagal Memulai Berbincang Grup*\n\n` +
         `${detail}`
@@ -274,7 +292,7 @@ const handler = async (m, { conn, args, text, command, usedPrefix }) => {
   }
 
   const { track } = result
-  const durationLabel = formatDurationClock(track.durationSec)
+  const durationLabel = track.durationSec > 0 ? formatDurationClock(track.durationSec) : 'Tidak diketahui'
 
   // 4. DELIVER — kirim informasi pemutaran panggilan grup.
   if (result.action === 'queued') {

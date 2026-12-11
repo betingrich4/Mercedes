@@ -26,14 +26,14 @@ const PROFILE_CONFIGS = {
   android: {
     id: 'android',
     label: 'WhatsApp Biasa (Android Companion)',
-    browser: ['Android', 'Android', '14.0.0'],
+    browser: ['Android', 'Chrome', '14.0.0'],
     companionPlatform: 'android',
     supportsViewOnce: true
   },
   smb_android: {
     id: 'smb_android',
     label: 'WhatsApp Business (SMB Android Companion)',
-    browser: ['Android', 'Android', '14.0.0'],
+    browser: ['Android', 'Chrome', '14.0.0'],
     companionPlatform: 'smb_android',
     supportsViewOnce: true
   }
@@ -236,7 +236,7 @@ export async function detectAccountProfile({
 
         if (ogDesc.toLowerCase().includes('whatsapp: more than')) {
           return {
-            profile: 'android',
+            profile: 'web',
             accountType: 'regular',
             source: 'wa.me',
             displayName: null
@@ -256,7 +256,7 @@ export async function detectAccountProfile({
     if (!digits || !hintPhone || digits === hintPhone) {
       const biz = isBusinessPlatformName(hint.platform)
       return {
-        profile: biz ? 'smb_android' : 'android',
+        profile: biz ? 'smb_android' : 'web',
         accountType: biz ? 'business' : 'regular',
         source: 'hint',
         displayName: null
@@ -265,7 +265,7 @@ export async function detectAccountProfile({
   }
 
   return {
-    profile: 'android',
+    profile: 'web',
     accountType: 'regular',
     source: 'default',
     displayName: null

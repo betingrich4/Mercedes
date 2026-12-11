@@ -7,6 +7,9 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { pipeline } from 'node:stream/promises'
 import { Readable, Transform } from 'node:stream'
 import nodeDatachannel from 'node-datachannel'
@@ -16,9 +19,13 @@ import {
   createCallManager,
   createAudioPlayer,
   createAudioResource,
+  StreamType,
   AudioPlayerStatus,
   CallStatus
 } from '@rexxhayanasi/elaina-baileys/voip'
+import store from './store.js'
+
+const execFileAsync = promisify(execFile)
 
 if (!process.env.FFMPEG_PATH && ffmpegStatic) {
   process.env.FFMPEG_PATH = ffmpegStatic
@@ -28,7 +35,10 @@ const TEMP_DIR = path.join(os.tmpdir(), 'marimo-playcall')
 export const MAX_DURATION_SEC = 3 * 60 * 60
 export const MAX_AUDIO_BYTES = 150 * 1024 * 1024
 const MAX_AUDIO_MB = Math.round(MAX_AUDIO_BYTES / (1024 * 1024))
+const VOIP_SAMPLE_RATE = 16000
+const VOIP_BYTES_PER_SEC = VOIP_SAMPLE_RATE * 2
 const DOWNLOAD_TIMEOUT_MS = 120 * 1000
+const TRANSCODE_TIMEOUT_MS = 120 * 1000
 const PLAYER_TIMEOUT_MS = 15 * 1000
 const STALE_FILE_AGE_MS = 6 * 60 * 60 * 1000
 const YT_VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
@@ -43,6 +53,21 @@ class ValidationRejectionError extends Error {
 }
 
 const INNERTUBE_CLIENTS = [
+  {
+    name: 'ANDROID_VR',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    client: {
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.60.19',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12L',
+      hl: 'id',
+      gl: 'ID'
+    }
+  },
   {
     name: 'ANDROID',
     ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip',
@@ -88,7 +113,9 @@ let callManagerInitPromise = null
 let attachedSock = null
 let activeSession = null
 let pendingCallStart = null
+let pendingTeardownPromise = null
 const pendingVoiceChatGroupJids = new Set()
+const pendingOfferPhashByGroup = new Map()
 const pendingGroupOffers = new Map()
 const observedGroupOffers = new Map()
 const observedCallIdToGroup = new Map()
@@ -203,8 +230,26 @@ function pickBestAudioFormat(adaptiveFormats = [], durationSec = 0) {
   return pool[0]
 }
 
+async function fetchYouTubeOembedMeta(canonicalUrl) {
+  try {
+    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(8000)
+    })
+    if (!res.ok) return null
+    const data = await res.json()
+    if (data && typeof data === 'object' && data.title) {
+      return {
+        title: String(data.title).trim(),
+        author: String(data.author_name || 'YouTube').trim()
+      }
+    }
+  } catch {}
+  return null
+}
+
 async function fetchInnerTubeAudioCandidate(videoId) {
-  let lastReason = 'Audio YouTube tidak tersedia atau gagal diakses.'
+  let lastReason = 'Audio YouTube tidak tersedia dari InnerTube.'
 
   for (const profile of INNERTUBE_CLIENTS) {
     try {
@@ -272,7 +317,8 @@ async function fetchInnerTubeAudioCandidate(videoId) {
         author: String(details.author || 'YouTube').trim(),
         durationSec,
         format,
-        userAgent: profile.ua
+        userAgent: profile.ua,
+        lastReason: null
       }
     } catch (err) {
       if (err instanceof ValidationRejectionError) {
@@ -282,7 +328,13 @@ async function fetchInnerTubeAudioCandidate(videoId) {
     }
   }
 
-  throw new ValidationRejectionError('unavailable', lastReason)
+  return { unavailableReason: lastReason }
+}
+
+function isLikelyHtmlOrJsonPayload(chunk) {
+  if (!chunk || chunk.length < 4) return false
+  const head = Buffer.from(chunk.subarray(0, Math.min(chunk.length, 64))).toString('utf8').trimStart().toLowerCase()
+  return head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{')
 }
 
 async function downloadAudioStreamToFile(streamUrl, { headers = {}, filePath }) {
@@ -294,6 +346,12 @@ async function downloadAudioStreamToFile(streamUrl, { headers = {}, filePath }) 
   if (!res.ok || !res.body) {
     await res.body?.cancel?.().catch(() => {})
     return { ok: false, status: res.status }
+  }
+
+  const contentType = String(res.headers.get('content-type') || '').toLowerCase()
+  if (contentType.includes('text/html') || contentType.includes('application/json')) {
+    await res.body.cancel().catch(() => {})
+    return { ok: false, status: 'invalid_content_type' }
   }
 
   const contentLen = Number(res.headers.get('content-length') || 0)
@@ -309,6 +367,10 @@ async function downloadAudioStreamToFile(streamUrl, { headers = {}, filePath }) 
   let receivedBytes = 0
   const sizeLimiter = new Transform({
     transform(chunk, _enc, cb) {
+      if (receivedBytes === 0 && isLikelyHtmlOrJsonPayload(chunk)) {
+        cb(new Error('Upstream returned HTML/JSON error page instead of media'))
+        return
+      }
       receivedBytes += chunk.length
       if (receivedBytes > MAX_AUDIO_BYTES) {
         cb(
@@ -328,35 +390,144 @@ async function downloadAudioStreamToFile(streamUrl, { headers = {}, filePath }) 
     await pipeline(Readable.fromWeb(res.body), sizeLimiter, fs.createWriteStream(filePath))
   } catch (err) {
     safeUnlink(filePath)
-    throw err
+    if (err instanceof ValidationRejectionError) {
+      throw err
+    }
+    return { ok: false, status: err?.message || 'stream_error' }
+  }
+
+  if (receivedBytes < 1024) {
+    safeUnlink(filePath)
+    return { ok: false, status: 'empty_payload' }
   }
 
   return {
     ok: true,
     sizeBytes: receivedBytes,
-    contentType: res.headers.get('content-type') || ''
+    contentType
   }
 }
 
-async function fetchFallbackMp3Candidate(canonicalUrl) {
+async function fetchFallbackAudioCandidates(canonicalUrl) {
+  const candidates = []
+  const endpoints = [
+    {
+      url: `https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`,
+      mimetype: 'audio/mpeg',
+      ext: 'mp3'
+    },
+    {
+      url: `https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(canonicalUrl)}`,
+      mimetype: 'video/mp4',
+      ext: 'mp4'
+    }
+  ]
+
+  for (const ep of endpoints) {
+    try {
+      const res = await fetch(ep.url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(25000)
+      })
+      if (!res.ok) continue
+      const data = await res.json()
+      const dlUrl = data?.result?.download_url
+      if (data?.success && typeof dlUrl === 'string' && dlUrl) {
+        candidates.push({
+          url: dlUrl,
+          mimetype: ep.mimetype,
+          ext: ep.ext,
+          title: typeof data?.result?.title === 'string' ? data.result.title.trim() : ''
+        })
+      }
+    } catch {}
+  }
+
+  return candidates
+}
+
+async function downloadViaYtDlp(canonicalUrl, outputTemplate) {
+  const ytdlpBin = process.env.YTDLP_PATH || 'yt-dlp'
+  const args = [
+    '--no-playlist',
+    '--no-warnings',
+    '--max-filesize', `${MAX_AUDIO_MB}M`,
+    '-f', 'bestaudio/best',
+    '-o', outputTemplate
+  ]
+  if (process.env.YT_COOKIES_PATH && fs.existsSync(process.env.YT_COOKIES_PATH)) {
+    args.push('--cookies', process.env.YT_COOKIES_PATH)
+  }
+  args.push(canonicalUrl)
+
   try {
-    const endpoint = `https://apis.davidcyriltech.my.id/download/ytmp3?url=${encodeURIComponent(canonicalUrl)}`
-    const res = await fetch(endpoint, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(25000)
+    await execFileAsync(ytdlpBin, args, {
+      timeout: DOWNLOAD_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024
     })
-    if (!res.ok) return null
-    const data = await res.json()
-    const dlUrl = data?.result?.download_url
-    if (data?.success && typeof dlUrl === 'string' && dlUrl) {
-      return { url: dlUrl, mimetype: 'audio/mpeg', ext: 'mp3' }
+  } catch {
+    return null
+  }
+
+  const baseDir = path.dirname(outputTemplate)
+  const prefix = path.basename(outputTemplate).replace(/\.\([^)]+\)$/, '').replace(/\.%\(ext\)s$/, '')
+  try {
+    const entries = await fsp.readdir(baseDir)
+    const match = entries.find((name) => name.startsWith(prefix) && !name.endsWith('.part'))
+    if (match) {
+      return path.join(baseDir, match)
     }
   } catch {}
   return null
 }
 
+async function transcodeAudioToVoipPcm(inputPath, videoId) {
+  const ffmpegBin = process.env.FFMPEG_PATH || ffmpegStatic || 'ffmpeg'
+  const pcmPath = path.join(TEMP_DIR, `${videoId}-${Date.now()}.pcm`)
+  const filterChains = [
+    'volume=0.78,highpass=f=55,lowpass=f=7600,dynaudnorm=f=150:g=15:p=0.85:m=6,alimiter=limit=0.88',
+    'volume=0.75,highpass=f=55,lowpass=f=7600',
+    'volume=0.75'
+  ]
+
+  for (const af of filterChains) {
+    try {
+      await execFileAsync(
+        ffmpegBin,
+        [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-y',
+          '-i', inputPath,
+          '-vn',
+          '-af', af,
+          '-f', 's16le',
+          '-ar', String(VOIP_SAMPLE_RATE),
+          '-ac', '1',
+          pcmPath
+        ],
+        { timeout: TRANSCODE_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 }
+      )
+      const stat = await fsp.stat(pcmPath).catch(() => null)
+      if (stat && stat.size >= VOIP_BYTES_PER_SEC) {
+        return {
+          pcmPath,
+          sizeBytes: stat.size,
+          durationSec: Math.max(1, Math.round(stat.size / VOIP_BYTES_PER_SEC))
+        }
+      }
+      safeUnlink(pcmPath)
+    } catch {
+      safeUnlink(pcmPath)
+    }
+  }
+
+  return null
+}
+
 /**
- * Resolves a YouTube link and downloads its audio stream into a temporary file for VoIP playback.
+ * Resolves a YouTube link, downloads its audio stream across multiple fallback tiers,
+ * and pre-transcodes it into clipped-safe 16 kHz mono PCM for jitter-free VoIP streaming.
  */
 export async function resolveAndDownloadYouTubeAudio(rawUrl) {
   const parsed = extractYouTubeVideoId(rawUrl)
@@ -367,55 +538,104 @@ export async function resolveAndDownloadYouTubeAudio(rawUrl) {
   await pruneStaleTempFiles()
   await fsp.mkdir(TEMP_DIR, { recursive: true })
 
+  const oembedPromise = fetchYouTubeOembedMeta(parsed.canonicalUrl)
   const candidate = await fetchInnerTubeAudioCandidate(parsed.videoId)
-  const mime = candidate.format.mimeType.split(';')[0].trim()
-  const ext = mime.includes('mp4') ? 'm4a' : mime.includes('webm') ? 'webm' : 'audio'
-  const filePath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${ext}`)
 
-  const tier1 = await downloadAudioStreamToFile(candidate.format.url, {
-    headers: { 'User-Agent': candidate.userAgent },
-    filePath
-  })
+  let downloadedPath = null
+  let downloadedMime = 'audio/mpeg'
+  let title = candidate?.title || ''
+  let author = candidate?.author || ''
+  let knownDurationSec = Number(candidate?.durationSec || 0)
 
-  if (tier1.ok) {
-    return {
-      videoId: parsed.videoId,
-      url: parsed.canonicalUrl,
-      title: candidate.title,
-      author: candidate.author,
-      durationSec: candidate.durationSec,
-      mimetype: mime,
-      sizeBytes: tier1.sizeBytes,
-      filePath
+  if (candidate && candidate.format?.url) {
+    const mime = candidate.format.mimeType.split(';')[0].trim()
+    const ext = mime.includes('mp4') ? 'm4a' : mime.includes('webm') ? 'webm' : 'audio'
+    const tier1Path = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${ext}`)
+    const tier1 = await downloadAudioStreamToFile(candidate.format.url, {
+      headers: { 'User-Agent': candidate.userAgent },
+      filePath: tier1Path
+    })
+    if (tier1.ok) {
+      downloadedPath = tier1Path
+      downloadedMime = mime
+    } else {
+      safeUnlink(tier1Path)
     }
   }
 
-  safeUnlink(filePath)
-  const fallback = await fetchFallbackMp3Candidate(parsed.canonicalUrl)
-  if (!fallback) {
-    throw new Error(`Gagal mengunduh stream audio YouTube (HTTP ${tier1.status}; fallback tidak tersedia).`)
+  if (!downloadedPath) {
+    const fallbacks = await fetchFallbackAudioCandidates(parsed.canonicalUrl)
+    for (const fb of fallbacks) {
+      const fbPath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${fb.ext}`)
+      const dl = await downloadAudioStreamToFile(fb.url, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        filePath: fbPath
+      })
+      if (dl.ok) {
+        downloadedPath = fbPath
+        downloadedMime = fb.mimetype
+        if (!title && fb.title) title = fb.title
+        break
+      }
+      safeUnlink(fbPath)
+    }
   }
 
-  const fallbackPath = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.${fallback.ext}`)
-  const tier2 = await downloadAudioStreamToFile(fallback.url, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-    filePath: fallbackPath
-  })
-
-  if (!tier2.ok) {
-    safeUnlink(fallbackPath)
-    throw new Error(`Gagal mengunduh stream audio YouTube (HTTP ${tier1.status}; fallback HTTP ${tier2.status}).`)
+  if (!downloadedPath) {
+    const ytdlpTemplate = path.join(TEMP_DIR, `${parsed.videoId}-${Date.now()}.%(ext)s`)
+    const ytdlpPath = await downloadViaYtDlp(parsed.canonicalUrl, ytdlpTemplate)
+    if (ytdlpPath) {
+      downloadedPath = ytdlpPath
+      downloadedMime = 'audio/webm'
+    }
   }
 
+  if (!downloadedPath) {
+    throw new ValidationRejectionError(
+      'unavailable',
+      candidate?.unavailableReason || 'Audio YouTube tidak dapat diunduh dari seluruh sumber yang tersedia saat ini.'
+    )
+  }
+
+  const oembed = await oembedPromise
+  if (!title) title = oembed?.title || `YouTube (${parsed.videoId})`
+  if (!author) author = oembed?.author || 'YouTube'
+
+  const transcoded = await transcodeAudioToVoipPcm(downloadedPath, parsed.videoId)
+  if (transcoded) {
+    safeUnlink(downloadedPath)
+    if (transcoded.durationSec > MAX_DURATION_SEC) {
+      safeUnlink(transcoded.pcmPath)
+      throw new ValidationRejectionError(
+        'duration_exceeded',
+        `Durasi audio (${formatDurationClock(transcoded.durationSec)}) melebihi batas maksimal ${formatDurationClock(MAX_DURATION_SEC)}.`,
+        { durationSec: transcoded.durationSec, maxDurationSec: MAX_DURATION_SEC }
+      )
+    }
+    return {
+      videoId: parsed.videoId,
+      url: parsed.canonicalUrl,
+      title,
+      author,
+      durationSec: knownDurationSec || transcoded.durationSec,
+      mimetype: 'audio/pcm',
+      sizeBytes: transcoded.sizeBytes,
+      filePath: transcoded.pcmPath,
+      rawType: true
+    }
+  }
+
+  const stat = await fsp.stat(downloadedPath).catch(() => null)
   return {
     videoId: parsed.videoId,
     url: parsed.canonicalUrl,
-    title: candidate.title,
-    author: candidate.author,
-    durationSec: candidate.durationSec,
-    mimetype: fallback.mimetype,
-    sizeBytes: tier2.sizeBytes,
-    filePath: fallbackPath
+    title,
+    author,
+    durationSec: knownDurationSec,
+    mimetype: downloadedMime,
+    sizeBytes: stat?.size || 0,
+    filePath: downloadedPath,
+    rawType: false
   }
 }
 
@@ -446,7 +666,16 @@ function teardownActiveSession(reason = 'cleanup') {
   try {
     session.subscription?.unsubscribe?.()
   } catch {}
-  session.call?.hangup?.().catch(() => {})
+  const hangupPromise = Promise.resolve(session.call?.hangup?.()).catch(() => {})
+  pendingTeardownPromise = Promise.race([
+    hangupPromise,
+    new Promise((resolve) => {
+      const t = setTimeout(resolve, 2500)
+      t.unref?.()
+    })
+  ]).finally(() => {
+    pendingTeardownPromise = null
+  })
   cleanupSessionFiles(session)
 }
 
@@ -469,6 +698,16 @@ function reconcileActiveSession() {
   return activeSession
 }
 
+function removePendingOnlyById(callId) {
+  if (!callId) return
+  const groupJid = observedCallIdToGroup.get(callId)
+  if (!groupJid) return
+  const pending = pendingGroupOffers.get(groupJid)
+  if (pending && (pending.callId === callId || pending.id === callId)) {
+    pendingGroupOffers.delete(groupJid)
+  }
+}
+
 function removeObservedCallById(callId) {
   if (!callId) return
   const groupJid = observedCallIdToGroup.get(callId)
@@ -484,13 +723,37 @@ function removeObservedCallById(callId) {
   }
 }
 
+function extractOfferGroupJid(node, child) {
+  const direct = child?.attrs?.['group-jid']
+  if (direct && String(direct).endsWith('@g.us')) return String(direct)
+  if (Array.isArray(child?.content)) {
+    const groupInfo = child.content.find((c) => c && typeof c === 'object' && c.tag === 'group_info')
+    const nested = groupInfo?.attrs?.['group-jid']
+    if (nested && String(nested).endsWith('@g.us')) return String(nested)
+  }
+  const from = node?.attrs?.from
+  if (from && String(from).endsWith('@g.us')) return String(from)
+  return ''
+}
+
+function pruneExpiredObservedOffers() {
+  const now = Date.now()
+  for (const [groupJid, entry] of observedGroupOffers.entries()) {
+    if (!entry || now - Number(entry.observedAt || 0) > STALE_FILE_AGE_MS) {
+      observedGroupOffers.delete(groupJid)
+      if (entry?.callId) observedCallIdToGroup.delete(entry.callId)
+    }
+  }
+}
+
 function recordIncomingOfferNode(node) {
   if (node?.tag !== 'call' || !Array.isArray(node.content)) return
+  pruneExpiredObservedOffers()
   for (const child of node.content) {
     if (!child || typeof child !== 'object') continue
     const callId = child.attrs?.['call-id']
     if (child.tag === 'offer') {
-      const groupJid = child.attrs?.['group-jid']
+      const groupJid = extractOfferGroupJid(node, child)
       if (!groupJid || !callId) continue
       const prev = observedGroupOffers.get(groupJid)
       if (prev?.callId && prev.callId !== callId) {
@@ -506,8 +769,15 @@ function recordIncomingOfferNode(node) {
       observedCallIdToGroup.set(callId, groupJid)
       continue
     }
-    if (child.tag === 'terminate' || (child.tag === 'reject' && !child.attrs?.reason)) {
-      removeObservedCallById(callId)
+    if (child.tag === 'terminate') {
+      const reason = String(child.attrs?.reason || '').toLowerCase()
+      if (reason === 'group_call_ended' || reason === 'ended_by_creator') {
+        removeObservedCallById(callId)
+      } else {
+        removePendingOnlyById(callId)
+      }
+    } else if (child.tag === 'reject' && !child.attrs?.reason) {
+      removePendingOnlyById(callId)
     }
   }
 }
@@ -535,7 +805,11 @@ export function bindVoiceChatObserver(sock) {
  * Converts outgoing group call `<offer>` stanzas into WhatsApp Group Voice Chat ("Berbincang Grup")
  * by adding `lightweight="1"` and `<silence reason="lightweight"/>` when initiated for a tracked group.
  */
-export function applyVoiceChatOfferTransform(node, trackedGroupJids = pendingVoiceChatGroupJids) {
+export function applyVoiceChatOfferTransform(
+  node,
+  trackedGroupJids = pendingVoiceChatGroupJids,
+  phashMap = pendingOfferPhashByGroup
+) {
   if (node?.tag !== 'call' || !Array.isArray(node.content)) return node
   let transformed = false
   const nextContent = node.content.map((child) => {
@@ -545,6 +819,10 @@ export function applyVoiceChatOfferTransform(node, trackedGroupJids = pendingVoi
 
     transformed = true
     const attrs = { ...child.attrs, lightweight: '1' }
+    const phash = phashMap?.get?.(groupJid)
+    if (phash && !attrs.phash) {
+      attrs.phash = phash
+    }
     const inner = Array.isArray(child.content) ? [...child.content] : []
     if (!inner.some((entry) => entry?.tag === 'silence')) {
       const silenceNode = { tag: 'silence', attrs: { reason: 'lightweight' } }
@@ -692,7 +970,77 @@ function createVoiceChatLoggerAdapter() {
   return adapter
 }
 
-function createVoiceChatSignalRepositoryProxy(signalRepository) {
+const SESSION_OP_TIMEOUT_MS = 8000
+
+function withTimeout(promise, ms, label = 'operation') {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms)
+      timer.unref?.()
+    })
+  ])
+}
+
+async function assertSessionsResilient(sock, jids, force = false) {
+  if (typeof sock?.assertSessions !== 'function') return false
+  const unique = [...new Set((jids || []).filter(Boolean))]
+  if (unique.length === 0) return false
+
+  try {
+    return await withTimeout(sock.assertSessions(unique, force), SESSION_OP_TIMEOUT_MS, 'assertSessions')
+  } catch {
+    const results = await Promise.allSettled(
+      unique.map((jid) => withTimeout(sock.assertSessions([jid], force), SESSION_OP_TIMEOUT_MS, 'assertSession'))
+    )
+    return results.some((r) => r.status === 'fulfilled' && r.value)
+  }
+}
+
+async function getUSyncDevicesResilient(sock, jids, useCache = true, ignoreZeroDevices = false) {
+  if (typeof sock?.getUSyncDevices !== 'function') return []
+  const unique = [...new Set((jids || []).filter(Boolean))]
+  if (unique.length === 0) return []
+
+  try {
+    const res = await withTimeout(
+      sock.getUSyncDevices(unique, useCache, ignoreZeroDevices),
+      SESSION_OP_TIMEOUT_MS,
+      'getUSyncDevices'
+    )
+    return Array.isArray(res) ? res : []
+  } catch {
+    const settled = await Promise.allSettled(
+      unique.map((jid) => withTimeout(sock.getUSyncDevices([jid], useCache, ignoreZeroDevices), 5000, 'getUSyncDevice'))
+    )
+    const collected = []
+    for (const item of settled) {
+      if (item.status === 'fulfilled' && Array.isArray(item.value)) {
+        collected.push(...item.value)
+      }
+    }
+    return collected
+  }
+}
+
+function warmGroupCallSessions(sock, rawJids = []) {
+  const toBare = (jid) => String(jid || '').trim().replace(/:\d+@/, '@')
+  const targets = [...new Set((rawJids || []).map(toBare).filter((j) => j.endsWith('@lid') || j.endsWith('@s.whatsapp.net')))]
+  if (!sock || targets.length === 0) return
+
+  const chunkSize = 10
+  void (async () => {
+    for (let i = 0; i < targets.length && i < 30; i += chunkSize) {
+      const slice = targets.slice(i, i + chunkSize)
+      const devices = await getUSyncDevicesResilient(sock, slice, true, false).catch(() => [])
+      const deviceJids = devices.map((d) => d?.jid).filter(Boolean)
+      const toAssert = deviceJids.length > 0 ? deviceJids : slice
+      await assertSessionsResilient(sock, toAssert, false).catch(() => {})
+    }
+  })()
+}
+
+function createVoiceChatSignalRepositoryProxy(signalRepository, sock) {
   if (!signalRepository || typeof signalRepository !== 'object') return signalRepository
   const toNodeBuffer = (value) => {
     if (!value || Buffer.isBuffer(value)) return value
@@ -714,10 +1062,18 @@ function createVoiceChatSignalRepositoryProxy(signalRepository) {
       }
       if (prop === 'encryptMessage' && typeof target.encryptMessage === 'function') {
         return async (args) => {
-          if (args && args.data != null && !Buffer.isBuffer(args.data)) {
-            return await target.encryptMessage({ ...args, data: toNodeBuffer(args.data) })
+          const normalizedArgs = args && args.data != null && !Buffer.isBuffer(args.data)
+            ? { ...args, data: toNodeBuffer(args.data) }
+            : args
+          try {
+            return await target.encryptMessage(normalizedArgs)
+          } catch (err) {
+            if (normalizedArgs?.jid && typeof sock?.assertSessions === 'function') {
+              await assertSessionsResilient(sock, [normalizedArgs.jid], true).catch(() => {})
+              return await target.encryptMessage(normalizedArgs)
+            }
+            throw err
           }
-          return await target.encryptMessage(args)
         }
       }
       const value = Reflect.get(target, prop, receiver)
@@ -728,7 +1084,7 @@ function createVoiceChatSignalRepositoryProxy(signalRepository) {
 
 function createVoiceChatSocketProxy(sock) {
   const wsProxy = createVoiceChatWsProxy(sock.ws)
-  const signalProxy = createVoiceChatSignalRepositoryProxy(sock.signalRepository)
+  const signalProxy = createVoiceChatSignalRepositoryProxy(sock.signalRepository, sock)
   const wasmLogger = createVoiceChatLoggerAdapter()
   return new Proxy(sock, {
     get(target, prop, receiver) {
@@ -740,6 +1096,13 @@ function createVoiceChatSocketProxy(sock) {
       }
       if (prop === 'logger') {
         return wasmLogger
+      }
+      if (prop === 'assertSessions' && typeof target.assertSessions === 'function') {
+        return async (jids, force) => await assertSessionsResilient(target, jids, force)
+      }
+      if (prop === 'getUSyncDevices' && typeof target.getUSyncDevices === 'function') {
+        return async (jids, useCache, ignoreZeroDevices) =>
+          await getUSyncDevicesResilient(target, jids, useCache, ignoreZeroDevices)
       }
       if (prop === 'onUnexpectedError') {
         return (err, ctx) => {
@@ -767,7 +1130,7 @@ function createVoiceChatSocketProxy(sock) {
 
 const RELAY_FINGERPRINT =
   'F9:CA:0C:98:A3:CC:71:D6:42:CE:5A:E2:53:D2:15:20:D3:1B:BA:D8:57:A4:F0:AF:BE:0B:FB:F3:6B:0C:A0:68'
-const RELAY_SHED_ALL_BYTES = 120_000
+const RELAY_SHED_ALL_BYTES = 24_000
 const FAUX_WEB_RELAY_PORT = 3478
 const TRUE_WEB_RELAY_PORT = 3480
 
@@ -798,7 +1161,7 @@ export function buildRelayAnswerSdp(offer, { ip, port, iceUfrag, icePwd }) {
       if (line.startsWith('a=ice-ufrag:')) return `a=ice-ufrag:${iceUfrag}`
       if (line.startsWith('a=ice-pwd:')) return `a=ice-pwd:${icePwd}`
       if (line.startsWith('a=fingerprint:')) return `a=fingerprint:sha-256 ${RELAY_FINGERPRINT}`
-      if (line.startsWith('a=max-message-size:')) return 'a=max-message-size:1200'
+      if (line.startsWith('a=max-message-size:')) return 'a=max-message-size:1500'
       return line
     })
     .concat(...candidateLines, 'a=end-of-candidates', '')
@@ -898,16 +1261,57 @@ function createVoiceChatRelayDialer(timeoutMs = 18_000) {
   }
 }
 
-function collectRemoteGroupTargets(sock, resolvedMeta, preferredJid = '') {
+function isValidGroupCallTargetJid(jid) {
+  if (!jid || (!jid.endsWith('@lid') && !jid.endsWith('@s.whatsapp.net'))) return false
+  const user = jid.split('@')[0]?.split(':')[0] || ''
+  if (!user || user === '0') return false
+  if (/^1313555\d{4}$|^131655500\d{2}$/.test(user)) return false
+  return true
+}
+
+async function resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta) {
+  if (typeof sock?.groupQuery === 'function') {
+    try {
+      const res = await withTimeout(
+        sock.groupQuery(groupJid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }]),
+        6000,
+        'groupQueryPhash'
+      )
+      const groupNode = Array.isArray(res?.content)
+        ? res.content.find((c) => c && typeof c === 'object' && c.tag === 'group')
+        : null
+      const serverPhash = groupNode?.attrs?.phash || groupNode?.attrs?.p_hash
+      if (typeof serverPhash === 'string' && serverPhash.trim()) {
+        return serverPhash.trim()
+      }
+    } catch {}
+  }
+
+  const participants = (resolvedMeta?.participants || [])
+    .map((p) => {
+      const candidate = p?.lid || p?.id || p?.jid || p?.phoneNumber
+      return candidate ? String(candidate).trim().replace(/:\d+@/, '@') : ''
+    })
+    .filter((j) => isValidGroupCallTargetJid(j))
+  if (participants.length === 0) return null
+
+  const unique = [...new Set(participants)].sort()
+  const digest = createHash('sha256').update(unique.join('')).digest('base64')
+  return '2:' + digest.slice(0, 6)
+}
+
+function collectRemoteGroupTargets(sock, resolvedMeta, preferredJids = []) {
   const toBare = (jid) => String(jid || '').trim().replace(/:\d+@/, '@')
   const selfIds = new Set(
     [sock.authState?.creds?.me?.id, sock.authState?.creds?.me?.jid, sock.authState?.creds?.me?.lid, sock.user?.id, sock.user?.lid]
       .map(toBare)
       .filter(Boolean)
   )
-  const preferredBare = toBare(preferredJid)
+  const preferredList = Array.isArray(preferredJids) ? preferredJids : [preferredJids]
+  const preferredSet = new Set(preferredList.map(toBare).filter(Boolean))
   const seen = new Set()
-  const targets = []
+  const lidTargets = []
+  const pnTargets = []
   let preferredTarget = null
 
   for (const participant of resolvedMeta?.participants || []) {
@@ -916,19 +1320,24 @@ function collectRemoteGroupTargets(sock, resolvedMeta, preferredJid = '') {
     const pn = toBare(participant?.phoneNumber)
     if (!id && !lid && !pn) continue
     if ([id, lid, pn].some((candidate) => candidate && selfIds.has(candidate))) continue
-    const chosen = (lid && lid.endsWith('@lid')) ? lid : (id || pn)
-    if (!chosen || seen.has(chosen)) continue
+    const chosen = (lid && lid.endsWith('@lid')) ? lid : (isValidGroupCallTargetJid(id) ? id : pn)
+    if (!isValidGroupCallTargetJid(chosen) || seen.has(chosen)) continue
     seen.add(chosen)
 
-    const isPreferred = Boolean(preferredBare && [chosen, id, lid, pn].includes(preferredBare))
+    const isPreferred = [chosen, id, lid, pn].some((candidate) => candidate && preferredSet.has(candidate))
     if (isPreferred && !preferredTarget) {
       preferredTarget = chosen
       continue
     }
-    targets.push(chosen)
+    if (chosen.endsWith('@lid')) {
+      lidTargets.push(chosen)
+    } else {
+      pnTargets.push(chosen)
+    }
   }
 
-  return preferredTarget ? [preferredTarget, ...targets] : targets
+  const ordered = [...lidTargets, ...pnTargets]
+  return preferredTarget ? [preferredTarget, ...ordered] : ordered
 }
 
 async function ensureCallManager(sock) {
@@ -968,10 +1377,10 @@ async function ensureCallManager(sock) {
       observedCallIdToGroup.set(incoming.id, incoming.groupJid)
     })
     manager.on('missed', (callId) => {
-      removeObservedCallById(callId)
+      removePendingOnlyById(callId)
     })
     manager.on('endedElsewhere', (callId) => {
-      removeObservedCallById(callId)
+      removePendingOnlyById(callId)
     })
 
     callManager = manager
@@ -994,10 +1403,36 @@ function startTrackPlayback(session, track) {
   if (!process.env.FFMPEG_PATH && ffmpegStatic) {
     process.env.FFMPEG_PATH = ffmpegStatic
   }
-  const resource = createAudioResource(track.filePath, { metadata: track })
+  const resource = track.rawType
+    ? createAudioResource(fs.createReadStream(track.filePath, { highWaterMark: 64 * 1024 }), {
+        inputType: StreamType.Raw,
+        metadata: track
+      })
+    : createAudioResource(track.filePath, { metadata: track })
   session.currentTrack = track
   session.currentResource = resource
+  session.playbackStarted = true
   session.player.play(resource)
+}
+
+function ensureSessionPlayback(session) {
+  if (!session || activeSession !== session || session.call.status === CallStatus.Ended) return
+  const hasRemoteParticipant = session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1
+  if (!hasRemoteParticipant) return
+
+  if (session.player.state.status === AudioPlayerStatus.AutoPaused) {
+    session.player.unpause()
+    return
+  }
+
+  if (session.currentTrack && session.player.state.status === AudioPlayerStatus.Idle && !session.replacingTrack) {
+    session.replacingTrack = true
+    try {
+      startTrackPlayback(session, session.currentTrack)
+    } finally {
+      session.replacingTrack = false
+    }
+  }
 }
 
 function advanceSessionQueue(session) {
@@ -1012,7 +1447,11 @@ function advanceSessionQueue(session) {
 
   if (session.queue.length > 0 && session.call.status !== CallStatus.Ended) {
     const nextTrack = session.queue.shift()
-    if (session.playbackStarted && session.call.status === CallStatus.Active) {
+    const shouldPlayNow =
+      session.playbackStarted ||
+      session.call.status === CallStatus.Active ||
+      (session.call.participants?.length || 0) > 1
+    if (shouldPlayNow) {
       session.replacingTrack = true
       try {
         startTrackPlayback(session, nextTrack)
@@ -1036,9 +1475,35 @@ function advanceSessionQueue(session) {
 }
 
 function attachCallLifecycle(session) {
-  const { call, player } = session
+  const { call, player, sock } = session
 
   call.on('error', () => {})
+
+  call.on('participantJoin', (participant) => {
+    if (participant?.jid && sock) {
+      warmGroupCallSessions(sock, [participant.jid])
+    }
+    ensureSessionPlayback(session)
+  })
+
+  call.on('rosterUpdate', (update) => {
+    if (sock && Array.isArray(update?.participants)) {
+      const joining = update.participants.map((p) => p?.jid).filter(Boolean)
+      if (joining.length > 0) {
+        warmGroupCallSessions(sock, joining)
+      }
+    }
+    ensureSessionPlayback(session)
+  })
+
+  call.on('debug', (event) => {
+    if (event?.type === 'groupRekeyFailed' && sock && call.status !== CallStatus.Ended) {
+      const rosterJids = (call.groupState?.snapshot?.participants || []).map((p) => p?.jid).filter(Boolean)
+      if (rosterJids.length > 0) {
+        warmGroupCallSessions(sock, rosterJids)
+      }
+    }
+  })
 
   player.on('error', () => {
     if (activeSession === session) {
@@ -1049,11 +1514,8 @@ function attachCallLifecycle(session) {
   call.on('stateChange', (_oldState, newState) => {
     if (activeSession !== session) return
 
-    if (newState.status === CallStatus.Active && !session.playbackStarted) {
-      session.playbackStarted = true
-      if (session.currentTrack) {
-        startTrackPlayback(session, session.currentTrack)
-      }
+    if (newState.status === CallStatus.Active) {
+      ensureSessionPlayback(session)
       return
     }
 
@@ -1105,34 +1567,66 @@ export function getPlayCallConflict(groupJid) {
   return null
 }
 
-async function tryJoinExistingGroupVoiceChat(manager, groupJid) {
+async function resetCallManager(sock) {
+  if (callManager) {
+    const oldManager = callManager
+    callManager = null
+    attachedSock = null
+    await oldManager.destroy().catch(() => {})
+  }
+  return await ensureCallManager(sock)
+}
+
+async function tryJoinExistingGroupVoiceChat(manager, sock, groupJid) {
+  let activeMgr = manager
   let pendingEntry = pendingGroupOffers.get(groupJid)
 
-  if (!pendingEntry || !manager.ringing?.has(pendingEntry.callId)) {
+  if (!pendingEntry || !activeMgr.ringing?.has(pendingEntry.callId)) {
     const observed = observedGroupOffers.get(groupJid)
     if (observed?.node) {
+      const replayNode = {
+        ...observed.node,
+        attrs: { ...(observed.node.attrs || {}) }
+      }
+      delete replayNode.attrs.offline
+
       pendingVoiceChatGroupJids.add(groupJid)
       try {
-        await manager.ingest(encodeBinaryNode(observed.node)).catch(() => {})
+        await activeMgr.ingest(encodeBinaryNode(replayNode)).catch(() => {})
       } finally {
         pendingVoiceChatGroupJids.delete(groupJid)
       }
       pendingEntry = pendingGroupOffers.get(groupJid)
+
+      // If this VoipEngine already saw/ended that callId before !pc stop while humans remain in the Voice Chat,
+      // recreate CallManager once and replay the observed offer into a clean engine instance.
+      if ((!pendingEntry || !activeMgr.ringing?.has(pendingEntry.callId)) && !reconcileActiveSession() && sock) {
+        try {
+          activeMgr = await resetCallManager(sock)
+          pendingVoiceChatGroupJids.add(groupJid)
+          try {
+            await activeMgr.ingest(encodeBinaryNode(replayNode)).catch(() => {})
+          } finally {
+            pendingVoiceChatGroupJids.delete(groupJid)
+          }
+          pendingEntry = pendingGroupOffers.get(groupJid)
+        } catch {}
+      }
     }
   }
 
-  if (!pendingEntry?.call || !manager.ringing?.has(pendingEntry.callId)) {
-    return null
+  if (!pendingEntry?.call || !activeMgr.ringing?.has(pendingEntry.callId)) {
+    return { call: null, manager: activeMgr }
   }
 
   try {
     const joinedCall = await pendingEntry.call.accept()
     pendingGroupOffers.delete(groupJid)
-    return joinedCall
+    return { call: joinedCall, manager: activeMgr }
   } catch {
     removeObservedCallById(pendingEntry.callId)
     pendingGroupOffers.delete(groupJid)
-    return null
+    return { call: null, manager: activeMgr }
   }
 }
 
@@ -1141,7 +1635,7 @@ async function tryJoinExistingGroupVoiceChat(manager, groupJid) {
  */
 export async function playYouTubeInGroupCall(
   sock,
-  { groupJid, groupMetadata = null, url, requestedBy = '', requestedByJid = '', replaceCurrent = false }
+  { groupJid, groupMetadata = null, url, requestedBy = '', requestedByJid = '', requestedByAltJid = '', replaceCurrent = false }
 ) {
   const initialConflict = getPlayCallConflict(groupJid)
   if (initialConflict) {
@@ -1223,7 +1717,7 @@ export async function playYouTubeInGroupCall(
         session.queue = []
         const prevPath = session.currentTrack?.filePath
 
-        if (session.playbackStarted && session.call.status === CallStatus.Active) {
+        if (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1) {
           session.replacingTrack = true
           try {
             startTrackPlayback(session, track)
@@ -1247,7 +1741,7 @@ export async function playYouTubeInGroupCall(
         }
       }
 
-      if (!session.currentTrack && session.playbackStarted && session.call.status === CallStatus.Active) {
+      if (!session.currentTrack && (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1)) {
         startTrackPlayback(session, track)
         return {
           ok: true,
@@ -1268,16 +1762,46 @@ export async function playYouTubeInGroupCall(
       }
     }
 
-    const resolvedMeta = groupMetadata || (await sock.groupMetadata(groupJid))
+    let resolvedMeta = null
+    try {
+      resolvedMeta = await withTimeout(sock.groupMetadata(groupJid), 8000, 'groupMetadata')
+    } catch {
+      resolvedMeta = groupMetadata
+    }
+    if (!resolvedMeta) {
+      safeUnlink(track.filePath)
+      throw new Error('Gagal mengambil metadata grup terbaru untuk memulai Berbincang Grup.')
+    }
     if (pendingCallStart?.token === startToken && resolvedMeta?.subject) {
       pendingCallStart.groupName = resolvedMeta.subject
     }
 
-    let call = await tryJoinExistingGroupVoiceChat(manager, groupJid)
-    const actionMode = call ? 'joined' : 'started'
+    if (pendingTeardownPromise) {
+      await pendingTeardownPromise.catch(() => {})
+    }
+
+    let joinResult = await tryJoinExistingGroupVoiceChat(manager, sock, groupJid)
+    manager = joinResult.manager
+    let call = joinResult.call
+    let actionMode = call ? 'joined' : 'started'
+
+    const participantTotal = Number(resolvedMeta.participants?.length || resolvedMeta.size || 0)
+    const requesterAliases = new Set(
+      store.getAllAliases(requestedByJid, requestedByAltJid)
+    )
+    if (requestedByJid) requesterAliases.add(requestedByJid)
+    if (requestedByAltJid) requesterAliases.add(requestedByAltJid)
+    if (requestedByJid && requestedByJid.endsWith('@s.whatsapp.net')) {
+      const mappedLid = await sock.signalRepository?.lidMapping?.getLIDForPN?.(requestedByJid).catch(() => null)
+      if (mappedLid) requesterAliases.add(mappedLid)
+      const storedLid = store.getLid?.(requestedByJid)
+      if (storedLid) requesterAliases.add(storedLid)
+    }
+
+    let remoteTargets = collectRemoteGroupTargets(sock, resolvedMeta, [...requesterAliases])
+    const primaryTargets = remoteTargets.slice(0, 31)
 
     if (!call) {
-      const remoteTargets = collectRemoteGroupTargets(sock, resolvedMeta, requestedByJid)
       if (remoteTargets.length === 0) {
         safeUnlink(track.filePath)
         return {
@@ -1286,33 +1810,112 @@ export async function playYouTubeInGroupCall(
         }
       }
 
-      pendingVoiceChatGroupJids.add(groupJid)
-      try {
-        call = await manager.placeGroupCall(remoteTargets.slice(0, 31), { group: groupJid })
-      } catch (err) {
+      if (resolvedMeta.isCommunityAnnounce) {
         safeUnlink(track.filePath)
-        const msg = err?.message || String(err)
-        const rejectedMatch = msg.match(/group offer rejected with error (\d+)/i)
-        if (rejectedMatch) {
-          const code = rejectedMatch[1]
-          return {
-            ok: false,
-            reason: 'offer_rejected',
-            code,
-            targetCount: remoteTargets.length,
-            message: msg
+        return {
+          ok: false,
+          reason: 'community_announce_not_supported'
+        }
+      }
+
+      if (primaryTargets[0]) {
+        await withTimeout(
+          Promise.resolve().then(async () => {
+            const devList = await getUSyncDevicesResilient(sock, [primaryTargets[0]], true, false).catch(() => [])
+            const assertList = devList.map((d) => d?.jid).filter(Boolean)
+            if (assertList.length > 0) {
+              await assertSessionsResilient(sock, assertList, false).catch(() => {})
+            }
+          }),
+          2500,
+          'prewarm'
+        ).catch(() => {})
+      }
+
+      const tryPlaceVoiceChat = async (targetSlice, phash = null) => {
+        pendingVoiceChatGroupJids.add(groupJid)
+        if (phash) pendingOfferPhashByGroup.set(groupJid, phash)
+        else pendingOfferPhashByGroup.delete(groupJid)
+        try {
+          return await manager.placeGroupCall(targetSlice, { group: groupJid })
+        } finally {
+          pendingVoiceChatGroupJids.delete(groupJid)
+          pendingOfferPhashByGroup.delete(groupJid)
+        }
+      }
+
+      try {
+        call = await tryPlaceVoiceChat(primaryTargets)
+      } catch (err) {
+        let lastErr = err
+        let lastMsg = err?.message || String(err)
+        let lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
+        let lastTargetCount = primaryTargets.length
+
+        if (lastCode === '412' || lastCode === '411') {
+          await new Promise((r) => setTimeout(r, 350))
+          const retryJoin = await tryJoinExistingGroupVoiceChat(manager, sock, groupJid)
+          manager = retryJoin.manager
+          if (retryJoin.call) {
+            call = retryJoin.call
+            actionMode = 'joined'
           }
         }
-        throw err
-      } finally {
-        pendingVoiceChatGroupJids.delete(groupJid)
+
+        // If a multi-member offer hit 412 (e.g. a bystander device/privacy precondition failed),
+        // retry once targeting only the requester so the joinable group Voice Chat opens cleanly.
+        if (!call && lastCode === '412' && primaryTargets.length > 1) {
+          try {
+            lastTargetCount = 1
+            call = await tryPlaceVoiceChat([primaryTargets[0]])
+          } catch (retryErr) {
+            lastErr = retryErr
+            lastMsg = retryErr?.message || String(retryErr)
+            lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
+          }
+        }
+
+        // On large groups (>31 members) that still return 412, attach the group participant hash (phash)
+        // matching WhatsApp's large-group Voice Chat precondition and retry once with the single requester target.
+        if (!call && lastCode === '412' && participantTotal > 31) {
+          const groupPhash = await resolveGroupVoiceChatPhash(sock, groupJid, resolvedMeta).catch(() => null)
+          if (groupPhash) {
+            try {
+              lastTargetCount = 1
+              call = await tryPlaceVoiceChat([primaryTargets[0]], groupPhash)
+            } catch (phashErr) {
+              lastErr = phashErr
+              lastMsg = phashErr?.message || String(phashErr)
+              lastCode = lastMsg.match(/group offer rejected with error (\d+)/i)?.[1] || ''
+            }
+          }
+        }
+
+        if (!call) {
+          safeUnlink(track.filePath)
+          if (lastCode) {
+            return {
+              ok: false,
+              reason: 'offer_rejected',
+              code: lastCode,
+              targetCount: lastTargetCount,
+              participantTotal,
+              announce: Boolean(resolvedMeta.announce),
+              message: lastMsg
+            }
+          }
+          throw lastErr
+        }
       }
     }
+
+    warmGroupCallSessions(sock, remoteTargets.slice(0, 20))
 
     const player = createAudioPlayer({ behaviors: { noSubscriber: 'pause' } })
     const subscription = call.subscribe(player)
 
     const session = {
+      sock,
       groupJid,
       groupName: resolvedMeta?.subject || groupJid,
       call,
@@ -1332,11 +1935,7 @@ export async function playYouTubeInGroupCall(
     }
     activeSession = session
     attachCallLifecycle(session)
-
-    if (call.status === CallStatus.Active || (call.participants?.length || 0) > 1) {
-      session.playbackStarted = true
-      startTrackPlayback(session, track)
-    }
+    ensureSessionPlayback(session)
 
     const participantsCount = Math.max(0, (resolvedMeta?.participants?.length || 1) - 1)
     return {
@@ -1376,7 +1975,7 @@ export function skipGroupCallTrack(groupJid) {
   const skippedTitle = session.currentTrack.title || null
   const nextTrack = session.queue[0] || null
 
-  if (session.playbackStarted) {
+  if (session.playbackStarted || session.call.status === CallStatus.Active || (session.call.participants?.length || 0) > 1) {
     session.replacingTrack = true
     try {
       session.player.stop()
