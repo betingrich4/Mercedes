@@ -57,9 +57,9 @@ async function runSupervisor() {
  * Suppresses verbose libsignal session dump logs that clutter terminal output.
  */
 const LIBSIGNAL_NOISE_PATTERNS = [
-  'Closing session:',
-  'Opening session:',
-  'Removing old closed session:',
+  'Closing session',
+  'Opening session',
+  'Removing old closed session',
   'Session already closed',
   'Session already open',
   'Closing open session in favor of incoming prekey bundle',
@@ -135,6 +135,7 @@ async function startWorker() {
     myfunctionMod,
     hotreloadMod,
     calldebugMod,
+    voipPlayerMod,
     offlineSyncMod,
     pairingGuardMod,
     updaterMod,
@@ -152,6 +153,7 @@ async function startWorker() {
     import('./utils/myfunction.js'),
     import('./utils/hotreload.js'),
     import('./utils/calldebug.js'),
+    import('./utils/voipPlayer.js'),
     import('./utils/offlineSync.js'),
     import('./utils/pairingGuard.js'),
     import('./utils/updater.js'),
@@ -178,6 +180,7 @@ async function startWorker() {
   } = myfunctionMod
   const { startHotReloader, normalizePluginKey } = hotreloadMod
   const { bindCallDebugger } = calldebugMod
+  const { bindVoiceChatObserver } = voipPlayerMod
   const { bindOfflineSyncGuard } = offlineSyncMod
   const { bindPairingCodeGuard, isAuthCredsComplete, isIncompletePairingCreds } = pairingGuardMod
   const { registerUpdaterRuntimeHooks, runStartupVersionCheck, startUpdateWatcher } = updaterMod
@@ -440,7 +443,7 @@ async function startWorker() {
     }
     logger.info(`Companion Profile ➜ ${activeProfile.label}`)
 
-    const pinoLogger = pino({ level: 'error' })
+    const pinoLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' })
 
     const sock = makeWASocket({
       auth: {
@@ -542,6 +545,7 @@ async function startWorker() {
     crmstore.bind(sock)
     getViewOnceExtractor(sock)
     bindCallDebugger(sock)
+    bindVoiceChatObserver(sock)
 
     let pairingIssuedThisSocket = false
     const triggerPairingCodeRequest = async () => {

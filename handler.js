@@ -124,8 +124,10 @@ async function cacheIncomingViewOnce(sock, rawM, m) {
 }
 
 const MAX_GROUP_CACHE = 300
+const GROUP_SUBJECT_WARM_COOLDOWN_MS = 5 * 60 * 1000
 const groupCache = new Map()
 const groupInFlight = new Map()
+const groupSubjectWarmCooldown = new Map()
 
 function setHandlerGroupCache(chat, data) {
   if (!chat || !data) return
@@ -143,10 +145,12 @@ function setHandlerGroupCache(chat, data) {
 export function invalidateGroupCache(chat) {
   if (!chat) {
     groupCache.clear()
+    groupSubjectWarmCooldown.clear()
     store.invalidateGroupMetadata?.()
     return
   }
   groupCache.delete(chat)
+  groupSubjectWarmCooldown.delete(chat)
   store.invalidateGroupMetadata?.(chat)
 }
 
@@ -194,6 +198,31 @@ async function resolveGroupMetadata(sock, chat) {
 
   groupInFlight.set(chat, fetchPromise)
   return await fetchPromise
+}
+
+/**
+ * Resolves cached group subject for event logging without blocking on network metadata queries.
+ */
+function getGroupForLog(sock, chat) {
+  const cached = getCachedGroupOnly(chat)
+  if (cached) return cached
+
+  const subject = store.getGroupSubject(chat)
+  if (subject) return { id: chat, subject }
+
+  if (sock?.user && !groupInFlight.has(chat)) {
+    const now = Date.now()
+    const lastAttempt = groupSubjectWarmCooldown.get(chat) || 0
+    if (now - lastAttempt >= GROUP_SUBJECT_WARM_COOLDOWN_MS) {
+      if (groupSubjectWarmCooldown.has(chat)) groupSubjectWarmCooldown.delete(chat)
+      else if (groupSubjectWarmCooldown.size >= MAX_GROUP_CACHE) {
+        groupSubjectWarmCooldown.delete(groupSubjectWarmCooldown.keys().next().value)
+      }
+      groupSubjectWarmCooldown.set(chat, now)
+      resolveGroupMetadata(sock, chat).catch(() => {})
+    }
+  }
+  return null
 }
 
 /**
@@ -247,7 +276,7 @@ export async function handleMessages(sock, rawM, plugins) {
   // Exit early on non-command messages to avoid unnecessary SQLite writes and group metadata queries.
   if (!matchedPrefix) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
-    const cachedGroup = m.isGroup ? getCachedGroupOnly(chat) : null
+    const cachedGroup = m.isGroup ? getGroupForLog(sock, chat) : null
     logger.message(rawM, sock, cachedGroup)
     return
   }
@@ -259,7 +288,7 @@ export async function handleMessages(sock, rawM, plugins) {
   const matchedPlugin = resolveCommandPlugin(plugins, command)
   if (!matchedPlugin) {
     if (msgId) store.markMessageProcessed(chat, msgId, false)
-    const cachedGroup = m.isGroup ? getCachedGroupOnly(chat) : null
+    const cachedGroup = m.isGroup ? getGroupForLog(sock, chat) : null
     logger.message(rawM, sock, cachedGroup)
     return
   }

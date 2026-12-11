@@ -972,3 +972,55 @@ This major release hardens Marimo for uninterrupted 24/7 server deployments by i
 › Author  : habNoir
 
 > habNoir
+
+
+---
+
+## ✧ Marimo ── v2.0.5 ✧
+› Group Voice Chat (`!playcall` / `!pc`) YouTube VoIP Engine, Silent Passive Voice Chat Auto-Join, Strict Cross-Group Concurrency Lock, Unlimited Group Member Support & Log/Cache Refinements
+
+This release introduces live WhatsApp Group Voice Chat ("Berbincang Grup") music streaming via `!playcall` powered by `baileys-voip` and `node-datachannel`, passive detection to auto-join existing active group Voice Chats, strict cross-group locking, caller-prioritized unlimited group support, cleaner Baileys/libsignal terminal output, and non-blocking group subject warming for event logs.
+
+✧ Detailed Technical Breakdown ✧
+
+[+] 1. Group Voice Chat (`Berbincang Grup`) YouTube Audio Streaming (`utils/voipPlayer.js`, `plugins/tools/playcall.js`, `package.json`)
+    › Silent Voice Chat Offer & Relay Transport (`utils/voipPlayer.js`):
+      - Implemented `applyVoiceChatOfferTransform()` (`lightweight="1"` and `<silence reason="lightweight"/>`) and `normalizeVoiceChatGroupAck()` (UDP `<te2>` preference, `token_id`/`auth_token_id` fallback, and `<group_info>` attribute defaults across all `class="call"` ACKs/call stanzas including `offer`, `preaccept`, and `accept`).
+      - Built a `node-datachannel`-backed ICE/UDP relay dialer (`createVoiceChatRelayDialer` + `buildRelayAnswerSdp`) and integrated `@rexxhayanasi/elaina-baileys/voip` (`CallManager`, `AudioPlayer`, `createAudioResource`) with `node-datachannel` (`^0.33.7`) in `package.json`.
+      - Kept `utils/voipPlayer.js` and its internal VoIP logger completely silent (`level: 'silent'`) with no `[PlayCall]` console spam.
+    › Full Queue & Controls Plugin (`plugins/tools/playcall.js`):
+      - Added `!playcall` / `!pc` (`handler.group = true`) supporting YouTube URL playback, track queuing, `now`/`replace`, `add`/`queue`, `status`/`info`, `skip`/`next`, `mute`/`unmute`, and `stop`/`end`/`leave`.
+
+[+] 2. Unlimited Group Size, Strict Cross-Group Lock & Active Voice Chat Auto-Join (`utils/voipPlayer.js`, `plugins/tools/playcall.js`, `index.js`)
+    › Caller-Prioritized Unlimited Group Member Handling:
+      - Removed group participant limits; `collectRemoteGroupTargets()` places the requester (`requestedByJid`) first among remote participants and passes up to `31` destinations to `manager.placeGroupCall(..., { group: groupJid })` so any group size with `>= 1` remote member is accepted cleanly.
+    › Strict Cross-Group Concurrency Lock (`getPlayCallConflict`, `pendingCallStart`):
+      - Enforced an immediate cross-group lock from the start of `!playcall` (before YouTube audio download) through active playback/teardown, rejecting any `playcall` command/subcommand from another group with `busy_other_group` and preventing duplicate same-group initialization races (`busy_same_group`).
+    › Passive Voice Chat Observation & Auto-Join (`bindVoiceChatObserver`, `tryJoinExistingGroupVoiceChat`):
+      - Bound `bindVoiceChatObserver(sock)` inside `index.js` to track incoming group Voice Chat `<offer group-jid="...">` stanzas and clear ended calls on `<terminate>`, `<reject>`, `missed`, and `endedElsewhere`.
+      - When a group already has an active Voice Chat, `playYouTubeInGroupCall()` joins via `pendingEntry.call.accept()` (`action: 'joined'`) and falls back cleanly to creating a new session if the offer is stale.
+
+[+] 3. Socket Noise Reduction & Non-Blocking Group Log Warming (`index.js`, `handler.js`)
+    › Quiet Default Pino Level & Broadened Libsignal Filter (`index.js`):
+      - Defaulted Baileys `pino` log level to `process.env.BAILEYS_LOG_LEVEL || 'silent'` and broadened `LIBSIGNAL_NOISE_PATTERNS` prefix matches (`Closing session`, `Opening session`, `Removing old closed session`).
+    › Non-Blocking Event Log Group Subject Resolution (`handler.js`):
+      - Added `getGroupForLog()` with `store.getGroupSubject()` lookup and a `5m` cooldown (`GROUP_SUBJECT_WARM_COOLDOWN_MS`) background warm-up via `resolveGroupMetadata()` for uncached groups.
+
+✧ File Modification Matrix (v2.0.0 vs v2.0.5) ✧
+
+› package.json & package-lock.json ➔ Bumped version from `2.0.0` to `2.0.5`; added `"node-datachannel": "^0.33.7"` (with `@rexxhayanasi/elaina-baileys` synced at commit `a063cdd` / `v1.4.13`).
+› config.json, utils/logger.js & README.md ➔ Updated release version strings/fallbacks to `2.0.5`.
+› index.js                          ➔ Wired `bindVoiceChatObserver(sock)`, broadened `LIBSIGNAL_NOISE_PATTERNS`, and set default Baileys `pino` level to `process.env.BAILEYS_LOG_LEVEL || 'silent'`.
+› handler.js                        ➔ Added non-blocking `getGroupForLog()` with `5m` warm-up cooldown for group chat terminal logging.
+› ./utils/voipPlayer.js             ➔ NEW: VoIP Group Voice Chat engine with YouTube audio downloader, WebSocket offer/ACK proxies, silent logger, unlimited member selector, strict `getPlayCallConflict` lock, and `bindVoiceChatObserver` auto-join.
+› ./plugins/tools/playcall.js       ➔ NEW: Group `!playcall` / `!pc` music streaming plugin with queue controls, strict cross-group validation, and auto-join reporting.
+› CHANGELOG.md                      ➔ Appended v2.0.5 technical release notes.
+
+✧ Metadata ✧
+
+› Version : 2.0.5
+› Engine  : @rexxhayanasi/elaina-baileys (github:rexxzyid/elaina-baileys @ a063cdd / v1.4.13)
+› Storage : SQLite (WAL Mode)
+› Author  : habNoir
+
+> habNoir
