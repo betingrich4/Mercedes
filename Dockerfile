@@ -1,17 +1,36 @@
+FROM node:20-bullseye
 
+WORKDIR /app
 
-FROM node:lts-buster
-USER root
+# Install system dependencies
 RUN apt-get update && \
-    apt-get install -y ffmpeg webp git && \
-    apt-get upgrade -y && \
+    apt-get install -y \
+    ffmpeg \
+    webp \
+    git \
+    build-essential \
+    python3 && \
+    apt-get clean && \
     rm -rf /var/lib/apt/lists/*
-USER node
-RUN git clone https://github.com/betingrich4/Files /home/node/Files
-WORKDIR /home/node/n
-RUN chmod -R 777 /home/node/Files/
-RUN yarn install --network-concurrency 1
-EXPOSE 7860
+
+# Copy package files
+COPY package*.json ./
+
+# Install dependencies
+RUN npm install
+
+# Copy application code
+COPY . .
+
+# Create database directory
+RUN mkdir -p database
+
+# Set production environment
 ENV NODE_ENV=production
+
+# Expose port (optional, remove if not needed)
+EXPOSE 3000
+
+# Start application
 CMD ["npm", "start"]
 

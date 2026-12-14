@@ -1,59 +1,35 @@
 {
   "name": "Mercedes",
-  "description": "WhatsApp bot made by Marisel",
+  "description": "High-performance WhatsApp Multi-Device bot",
   "logo": "https://files.catbox.moe/lszre1.jpg",
-  "keywords": ["Mercedes"],
+  "keywords": ["Mercedes", "WhatsApp", "Bot"],
   "success_url": "/",
-
-    "stack": "container",
+  "stack": "heroku-24",
   "env": {
     "SESSION_ID": {
       "description": "Put the session-id here.",
       "required": true,
       "value": ""
-    },      
-    "PREFIX": {
-      "description": "paste your bot prefix note! Don't apply null prefix.",
-      "required": false,
-      "value": "."
     },
-    
-    "MODE": {
-      "description": "select your bot work type public-private-inbox-group.",
+    "PREFIX": {
+      "description": "Bot command prefix (e.g., !)",
       "required": false,
-      "value": "private"
-   }, 
-
+      "value": "!"
+    },
     "OWNER_NUMBER": {
-      "description": "put the owner number for bot.",
+      "description": "Owner phone number for bot administration.",
       "required": false,
       "value": "254740007567"
-
-    }, 
-
+    },
     "BOT_NAME": {
-      "description": "Type here the bot name.",
+      "description": "Display name for the bot.",
       "required": false,
       "value": "Mercedes"
-    }, 
-    "AUTO_RECORDING": {
-      "description": "Make it true if you want auto recoding.",
-      "required": false,
-      "value": "false"
-    },
-
-    "AUTO_TYPING": {
-      "description": "Make it true if you want auto typing.",
-      "required": false,
-      "value": "false"
     }
-
-},
-
-     "buildpacks": [
-        {
-            "url": "https://github.com/heroku/heroku-buildpack-nodejs.git"
-        }
-     ],
-  "stack": "heroku-24"
+  },
+  "buildpacks": [
+    {
+      "url": "https://github.com/heroku/heroku-buildpack-nodejs.git"
+    }
+  ]
 }

@@ -43,9 +43,14 @@ function deserializeMessageJson(raw) {
   return reviveLegacyBuffers(parsed)
 }
 
-const DB_DIR = './database/session'
-if (!fs.existsSync(DB_DIR)) {
-  fs.mkdirSync(DB_DIR, { recursive: true })
+const DB_DIR = process.env.MERCEDES_SESSION_DIR || './database/session'
+try {
+  if (!fs.existsSync(DB_DIR)) {
+    fs.mkdirSync(DB_DIR, { recursive: true })
+  }
+} catch (err) {
+  console.error(`[FATAL] Failed to create database directory at ${DB_DIR}:`, err.message)
+  process.exit(1)
 }
 
 const DB_PATH = path.join(DB_DIR, 'session.db')

@@ -10,9 +10,14 @@ import path from 'node:path'
 import Database from 'better-sqlite3'
 import { proto, jidNormalizedUser } from '@rexxhayanasi/elaina-baileys'
 
-const dbPath = './database/crmdb.db'
+const dbPath = process.env.MERCEDES_CRM_DIR ? path.join(process.env.MERCEDES_CRM_DIR, 'crmdb.db') : './database/crmdb.db'
 
-fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+try {
+  fs.mkdirSync(path.dirname(dbPath), { recursive: true })
+} catch (err) {
+  console.error(`[FATAL] Failed to create CRM database directory at ${path.dirname(dbPath)}:`, err.message)
+  process.exit(1)
+}
 
 const db = new Database(dbPath)
 
