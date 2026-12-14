@@ -1,11 +1,14 @@
 {
-  "name": "habnoir",
-  "version": "2.0.6",
-  "description": "Marimo - High-performance WhatsApp Multi-Device bot built on Elaina-Baileys",
+  "name": "mercedes",
+  "version": "1.0.0",
+  "description": "Mercedes - High-performance WhatsApp Multi-Device bot built on Elaina-Baileys",
   "license": "MIT",
-  "author": "habNoir",
+  "author": "betingrich4",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "node": ">=20.6.0"
+  },
   "scripts": {
     "start": "node index.js",
     "test": "node test.js"
